@@ -2,5 +2,5 @@
 builder = "NIXPACKS"
 
 [deploy]
-startCommand = "pnpm exec prisma db push --skip-generate && pnpm start"
+startCommand = "pnpm start"
 

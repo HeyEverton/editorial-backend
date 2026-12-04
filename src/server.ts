@@ -46,6 +46,7 @@ import {
     submitPublicSessionFeedback
 } from './controllers/review.controller.js';
 import { ensurePlanCatalogSynced } from './lib/planCatalog.js';
+import { ensureRunaSchema } from './lib/ensureSchema.js';
 import {
     createAsaasCustomer,
     subscribePlan,
@@ -251,11 +252,16 @@ const isDirectExecution =
     path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isDirectExecution && process.env.NODE_ENV !== 'test') {
-    ensurePlanCatalogSynced()
+    ensureRunaSchema()
+        .then(() => {
+            console.log('[SCHEMA] Tabelas e colunas do RUNA verificadas com segurança (modo aditivo).');
+            return ensurePlanCatalogSynced();
+        })
         .then(() => console.log('[PLANS] Catálogo oficial de planos sincronizado.'))
-        .catch((err) => console.warn('[PLANS] Aviso ao sincronizar planos no boot:', err?.message || err));
-
-    app.listen(PORT, () => {
-        console.log(`[SERVIDOR] Servidor rodando na porta ${PORT}`);
-    });
+        .catch((err) => console.error('[BOOT] Aviso durante sincronização de schema/planos:', err?.message || err))
+        .finally(() => {
+            app.listen(PORT, () => {
+                console.log(`[SERVIDOR] Servidor rodando na porta ${PORT}`);
+            });
+        });
 }

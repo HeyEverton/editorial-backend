@@ -123,11 +123,11 @@ model ClientBrandKit {
   userId               String
   name                 String
   niche                String    @default("")
-  targetAudience       String    @default("") @db.Text
-  pains                String    @default("") @db.Text
-  desires              String    @default("") @db.Text
+  targetAudience       String    @db.Text
+  pains                String    @db.Text
+  desires              String    @db.Text
   toneOfVoice          String    @default("")
-  differential         String    @default("") @db.Text
+  differential         String    @db.Text
   preset               String    @default("classic_gold")
   colorBackground      String    @default("#fffaf0")
   colorTitle           String    @default("#8a6d3b")
