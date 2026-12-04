@@ -1,8 +1,10 @@
 import { prisma } from './prisma.js';
+import { getMaxClientsForPlanSlug, resolvePlanSlugAlias } from './planCatalog.js';
 
 export const FREE_TASTING_LIMITS = {
   maxGenerationsPerMonth: 1,
   maxProjects: 1,
+  maxClients: 1,
 } as const;
 
 export interface PlanLike {
@@ -97,8 +99,12 @@ export interface EffectivePlanLimits {
   isAdmin: boolean;
   hasActivePaidPlan: boolean;
   planName: string;
+  planSlug: string;
   maxGenerationsPerMonth: number;
   maxProjects: number;
+  maxClients: number;
+  canUseProFeatures: boolean;
+  hasWhiteLabel: boolean;
 }
 
 export function getEffectivePlanLimits(user: UserPlanContext | null | undefined): EffectivePlanLimits {
@@ -107,18 +113,28 @@ export function getEffectivePlanLimits(user: UserPlanContext | null | undefined)
       isAdmin: true,
       hasActivePaidPlan: true,
       planName: user?.plan?.name || 'Admin',
+      planSlug: 'admin',
       maxGenerationsPerMonth: -1,
       maxProjects: -1,
+      maxClients: -1,
+      canUseProFeatures: true,
+      hasWhiteLabel: true,
     };
   }
 
   if (hasActivePaidPlan(user) && user?.plan) {
+    const canonicalSlug = resolvePlanSlugAlias(user.plan.slug);
+    const isProOrAbove = canonicalSlug === 'elite' || canonicalSlug === 'master';
     return {
       isAdmin: false,
       hasActivePaidPlan: true,
       planName: user.plan.name || 'Plano Ativo',
+      planSlug: canonicalSlug,
       maxGenerationsPerMonth: user.plan.maxGenerationsPerMonth,
       maxProjects: user.plan.maxProjects,
+      maxClients: getMaxClientsForPlanSlug(canonicalSlug, true, false),
+      canUseProFeatures: isProOrAbove,
+      hasWhiteLabel: Boolean(user.plan.hasWhiteLabel || canonicalSlug === 'master'),
     };
   }
 
@@ -126,8 +142,12 @@ export function getEffectivePlanLimits(user: UserPlanContext | null | undefined)
     isAdmin: false,
     hasActivePaidPlan: false,
     planName: 'Degustação Gratuita',
+    planSlug: 'free',
     maxGenerationsPerMonth: FREE_TASTING_LIMITS.maxGenerationsPerMonth,
     maxProjects: FREE_TASTING_LIMITS.maxProjects,
+    maxClients: FREE_TASTING_LIMITS.maxClients,
+    canUseProFeatures: false,
+    hasWhiteLabel: false,
   };
 }
 

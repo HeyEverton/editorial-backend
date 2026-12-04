@@ -31,7 +31,21 @@ import {
     updateUserRoleAndPlan,
     getAnalytics
 } from './controllers/admin.controller.js';
-import { generateEditorialDocument } from './controllers/ai.controller.js';
+import { generateEditorialDocument, refineEditorialBlock } from './controllers/ai.controller.js';
+import {
+    getClients,
+    getClientById,
+    createClient,
+    updateClient,
+    deleteClient
+} from './controllers/client.controller.js';
+import {
+    toggleProjectShare,
+    getProjectApprovals,
+    getPublicReview,
+    submitPublicSessionFeedback
+} from './controllers/review.controller.js';
+import { ensurePlanCatalogSynced } from './lib/planCatalog.js';
 import {
     createAsaasCustomer,
     subscribePlan,
@@ -156,16 +170,41 @@ app.post('/api/payments/cancel-subscription', authenticateToken, cancelUserSubsc
 app.post('/api/webhooks/asaas', handleWebhook);
 app.post('/api/payments/webhook', handleWebhook);
 
+const publicFeedbackRateLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 60,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+        error: 'Muitas avaliações em sequência',
+        message: 'Aguarde alguns instantes antes de enviar novas avaliações.'
+    }
+});
+
 /* ── IA E GERAÇÃO DE CONTEÚDO ── */
 app.post('/api/ai/generate', aiRateLimiter, authenticateToken, checkPermission('create', 'ai'), checkPlanLimits('generate_ai'), generateEditorialDocument);
+app.post('/api/ai/refine-block', aiRateLimiter, authenticateToken, checkPermission('create', 'ai'), refineEditorialBlock);
 
-/* ── PROJETOS ── */
+/* ── COFRE DE CLIENTES (BRAND KITS PERSISTENTES) ── */
+app.get('/api/clients', authenticateToken, getClients);
+app.get('/api/clients/:id', authenticateToken, getClientById);
+app.post('/api/clients', authenticateToken, createClient);
+app.put('/api/clients/:id', authenticateToken, updateClient);
+app.delete('/api/clients/:id', authenticateToken, deleteClient);
+
+/* ── PROJETOS & APROVAÇÃO DE PAUTA ── */
 app.post('/api/projects', authenticateToken, checkPermission('create', 'projects'), checkPlanLimits('create_project'), createProject);
 app.get('/api/projects', authenticateToken, checkPermission('list', 'projects'), getProjects);
 app.get('/api/projects/dashboard', authenticateToken, getDashboardStats);
 app.get('/api/projects/:id', authenticateToken, checkPermission('read', 'projects'), getProjectById);
 app.put('/api/projects/:id', authenticateToken, checkPermission('edit', 'projects'), updateProject);
 app.delete('/api/projects/:id', authenticateToken, checkPermission('delete', 'projects'), deleteProject);
+app.post('/api/projects/:id/share', authenticateToken, checkPermission('edit', 'projects'), toggleProjectShare);
+app.get('/api/projects/:id/approvals', authenticateToken, checkPermission('read', 'projects'), getProjectApprovals);
+
+/* ── PORTAL PÚBLICO DE APROVAÇÃO (SEM LOGIN) ── */
+app.get('/api/public/review/:shareToken', getPublicReview);
+app.post('/api/public/review/:shareToken/feedback', publicFeedbackRateLimiter, submitPublicSessionFeedback);
 
 /* ── ADMIN: CARGOS, PERMISSÕES, PLANOS, USUÁRIOS E ANALYTICS (RBAC) ── */
 app.get('/api/admin/roles', authenticateToken, checkPermission('list', 'roles'), getRoles);
@@ -212,6 +251,10 @@ const isDirectExecution =
     path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 
 if (isDirectExecution && process.env.NODE_ENV !== 'test') {
+    ensurePlanCatalogSynced()
+        .then(() => console.log('[PLANS] Catálogo oficial de planos sincronizado.'))
+        .catch((err) => console.warn('[PLANS] Aviso ao sincronizar planos no boot:', err?.message || err));
+
     app.listen(PORT, () => {
         console.log(`[SERVIDOR] Servidor rodando na porta ${PORT}`);
     });

@@ -10,6 +10,8 @@ import {
     FREE_TASTING_LIMITS,
 } from '../lib/planLimits.js';
 import { CANDIDATE_MODELS, MAX_RAW_TEXT_LENGTH } from '../controllers/ai.controller.js';
+import { resolvePlanSlugAlias, getMaxClientsForPlanSlug } from '../lib/planCatalog.js';
+import { computeOverallApprovalStatus } from '../controllers/review.controller.js';
 
 // ─────────────────────────────────────────────────────────────
 // REGRESSION TEST: SEC-09 - Sanitização de Strings contra XSS
@@ -339,4 +341,44 @@ test('AI Controller deve usar apenas modelos Gemini oficiais válidos e limitar 
         'gemini-2.0-flash',
     ]);
     assert.strictEqual(MAX_RAW_TEXT_LENGTH, 15000);
+});
+
+// ─────────────────────────────────────────────────────────────
+// PHASE 1 TESTS: Nova Escada de Planos, Cofre e Aprovação
+// ─────────────────────────────────────────────────────────────
+test('Nova escada de planos resolve aliases (estrategista -> elite, boutique -> master) e limites do Cofre', () => {
+    assert.strictEqual(resolvePlanSlugAlias('estrategista'), 'elite');
+    assert.strictEqual(resolvePlanSlugAlias('boutique'), 'master');
+    assert.strictEqual(resolvePlanSlugAlias('solo'), 'essencial');
+
+    assert.strictEqual(getMaxClientsForPlanSlug(null, false, false), 1);
+    assert.strictEqual(getMaxClientsForPlanSlug('essencial', true, false), 3);
+    assert.strictEqual(getMaxClientsForPlanSlug('elite', true, false), 15);
+    assert.strictEqual(getMaxClientsForPlanSlug('master', true, false), -1);
+    assert.strictEqual(getMaxClientsForPlanSlug(null, false, true), -1);
+});
+
+test('computeOverallApprovalStatus calcula corretamente APPROVED, CHANGES_REQUESTED e PENDING_REVIEW', () => {
+    assert.strictEqual(
+        computeOverallApprovalStatus(3, [
+            { sessionIndex: 0, status: 'APPROVED' },
+            { sessionIndex: 1, status: 'APPROVED' },
+            { sessionIndex: 2, status: 'APPROVED' },
+        ]),
+        'APPROVED'
+    );
+    assert.strictEqual(
+        computeOverallApprovalStatus(3, [
+            { sessionIndex: 0, status: 'APPROVED' },
+            { sessionIndex: 1, status: 'REVISION' },
+            { sessionIndex: 2, status: 'APPROVED' },
+        ]),
+        'CHANGES_REQUESTED'
+    );
+    assert.strictEqual(
+        computeOverallApprovalStatus(3, [
+            { sessionIndex: 0, status: 'APPROVED' },
+        ]),
+        'PENDING_REVIEW'
+    );
 });

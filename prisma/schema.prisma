@@ -32,6 +32,7 @@ model User {
   tokenTransactions    TokenTransaction[]
   paymentTransactions  PaymentTransaction[]
   projects             Project[]
+  clients              ClientBrandKit[]
 }
 
 model Plan {
@@ -117,14 +118,70 @@ model PaymentTransaction {
   user                User      @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
+model ClientBrandKit {
+  id                   String    @id
+  userId               String
+  name                 String
+  niche                String    @default("")
+  targetAudience       String    @default("") @db.Text
+  pains                String    @default("") @db.Text
+  desires              String    @default("") @db.Text
+  toneOfVoice          String    @default("")
+  differential         String    @default("") @db.Text
+  preset               String    @default("classic_gold")
+  colorBackground      String    @default("#fffaf0")
+  colorTitle           String    @default("#8a6d3b")
+  colorText            String    @default("#1a1a1a")
+  colorCard            String    @default("#ffffff")
+  colorCardText        String    @default("#1a1a1a")
+  colorCardAccent      String    @default("#8a6d3b")
+  fontStyle            String    @default("classic")
+  fontTitle            String    @default("playfair")
+  fontBody             String    @default("inter")
+  backgroundPattern    String    @default("pontinhos")
+  watermarkImage       String?   @db.LongText
+  watermarkOpacity     Float     @default(0.12)
+  watermarkGrayscale   Boolean   @default(true)
+  socialMediaSignature String?
+  designerSignature    String?
+  agencySignature      String?
+  companyName          String?
+  notes                String?   @db.Text
+  createdAt            DateTime  @default(now())
+  updatedAt            DateTime  @updatedAt
+  user                 User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  projects             Project[]
+}
+
 model Project {
-  id               String   @id
-  userId           String
-  name             String
-  shortDescription String   @default("")
-  content          Json
-  createdAt        DateTime @default(now())
-  updatedAt        DateTime @updatedAt
-  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  id                String                   @id
+  userId            String
+  clientId          String?
+  name              String
+  shortDescription  String                   @default("")
+  content           Json
+  shareToken        String?                  @unique
+  shareEnabled      Boolean                  @default(false)
+  approvalStatus    String                   @default("DRAFT")
+  approvalUpdatedAt DateTime?
+  createdAt         DateTime                 @default(now())
+  updatedAt         DateTime                 @updatedAt
+  user              User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  client            ClientBrandKit?          @relation(fields: [clientId], references: [id], onDelete: SetNull)
+  sessionFeedbacks  ProjectSessionFeedback[]
+}
+
+model ProjectSessionFeedback {
+  id           String   @id
+  projectId    String
+  sessionIndex Int
+  status       String   @default("PENDING")
+  comment      String?  @db.Text
+  reviewerName String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+  project      Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+
+  @@unique([projectId, sessionIndex])
 }
 

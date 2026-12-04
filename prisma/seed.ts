@@ -2,92 +2,52 @@ import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcrypt';
 import crypto from 'crypto';
 import { generateUlid } from '../src/lib/ulid.js';
+import { OFFICIAL_PLANS } from '../src/lib/planCatalog.js';
 
 const prisma = new PrismaClient();
 
 async function main() {
   console.log('[SEED] Iniciando população inicial do banco de dados com ULID e RBAC...');
 
-  // 1. Criar/Atualizar os 3 Planos Oficiais
-  const plansData = [
-    {
-      id: generateUlid(),
-      slug: 'essencial',
-      name: 'Essencial',
-      sub: 'O Ponto de Entrada',
-      audience: 'Para criadores solo e iniciantes no estrategismo.',
-      cta: 'Começar Agora',
-      priceMensal: 67,
-      priceAnual: 670,
-      maxGenerationsPerMonth: 10,
-      maxProjects: 5,
-      hasA3Export: false,
-      hasWhiteLabel: false,
-      asaasPlanId: 'plan_asaas_essencial_mock',
-      items: [
-        '10 Arquiteturas Editoriais por mês',
-        'Formulário Estratégico Guiado',
-        'Exportação em PDF Padrão',
-        'Acesso a 3 Presets Básicos',
-        'Suporte via E-mail',
-      ],
-    },
-    {
-      id: generateUlid(),
-      slug: 'elite',
-      name: 'Elite',
-      sub: 'O Padrão de Agência',
-      audience: 'Para estrategistas, social medias e agências boutique.',
-      cta: 'Tornar-me Elite',
-      priceMensal: 197,
-      priceAnual: 1970,
-      maxGenerationsPerMonth: -1,
-      maxProjects: 10,
-      hasA3Export: true,
-      hasWhiteLabel: false,
-      asaasPlanId: 'plan_asaas_elite_mock',
-      items: [
-        'Gerações Ilimitadas (I.A Gemini)',
-        'Exportação PDF A3 Estratégico',
-        '12+ Presets de Luxo (Classic Gold, Dark Onyx…)',
-        "Branding: Marca d'água + Assinatura Tripla",
-        'Histórico de até 10 Projetos Ativos',
-        'Suporte Prioritário',
-      ],
-    },
-    {
-      id: generateUlid(),
-      slug: 'master',
-      name: 'Master Black',
-      sub: 'Alta Consultoria',
-      audience: 'Para consultores premium, grandes agências e educadores.',
-      cta: 'Entrar para o Master Black',
-      priceMensal: 297,
-      priceAnual: 2490,
-      maxGenerationsPerMonth: -1,
-      maxProjects: -1,
-      hasA3Export: true,
-      hasWhiteLabel: true,
-      asaasPlanId: 'plan_asaas_master_mock',
-      items: [
-        'Tudo do Plano Elite',
-        'Modo White-Label (sem marca Runa)',
-        'Suporte VIP via WhatsApp',
-        'Presets Exclusivos e Customizados',
-        'Mentoria Trimestral em Grupo',
-      ],
-    },
-  ];
-
+  // 1. Criar/Atualizar os 3 Planos Oficiais (Nova Escada: Essencial / Estrategista / Boutique)
   const dbPlans: Record<string, any> = {};
-  for (const p of plansData) {
+  for (const p of OFFICIAL_PLANS) {
     const existing = await prisma.plan.findUnique({ where: { slug: p.slug } });
     if (!existing) {
-      dbPlans[p.slug] = await prisma.plan.create({ data: p });
+      dbPlans[p.slug] = await prisma.plan.create({
+        data: {
+          id: generateUlid(),
+          slug: p.slug,
+          name: p.name,
+          sub: p.sub,
+          audience: p.audience,
+          cta: p.cta,
+          priceMensal: p.priceMensal,
+          priceAnual: p.priceAnual,
+          maxGenerationsPerMonth: p.maxGenerationsPerMonth,
+          maxProjects: p.maxProjects,
+          hasA3Export: p.hasA3Export,
+          hasWhiteLabel: p.hasWhiteLabel,
+          asaasPlanId: p.asaasPlanId,
+          items: p.items,
+        },
+      });
     } else {
       dbPlans[p.slug] = await prisma.plan.update({
         where: { id: existing.id },
-        data: { hasA3Export: p.hasA3Export },
+        data: {
+          name: p.name,
+          sub: p.sub,
+          audience: p.audience,
+          cta: p.cta,
+          priceMensal: p.priceMensal,
+          priceAnual: p.priceAnual,
+          maxGenerationsPerMonth: p.maxGenerationsPerMonth,
+          maxProjects: p.maxProjects,
+          hasA3Export: p.hasA3Export,
+          hasWhiteLabel: p.hasWhiteLabel,
+          items: p.items,
+        },
       });
     }
   }

@@ -11,6 +11,7 @@ import {
     parsePlanMetadataFromDescription,
     ParsedPlanMetadata,
 } from '../lib/planLimits.js';
+import { resolvePlanSlugAlias } from '../lib/planCatalog.js';
 
 export { parsePlanMetadataFromDescription, type ParsedPlanMetadata };
 
@@ -199,8 +200,9 @@ export const subscribePlan = async (req: Request, res: Response) => {
         });
 
         if (!plan) {
+            const canonicalSlug = resolvePlanSlugAlias(planId);
             plan = await prisma.plan.findUnique({
-                where: { slug: planId }
+                where: { slug: canonicalSlug }
             });
         }
 

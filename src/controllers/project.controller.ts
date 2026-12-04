@@ -17,13 +17,24 @@ async function enforceWhiteLabelLimit(userId: string, content: any): Promise<any
 
 export async function createProject(req: AuthRequest, res: Response) {
     try {
-        const { name, shortDescription, content } = req.body;
+        const { name, shortDescription, content, clientId } = req.body;
 
         if (!name) {
             return res.status(400).json({
                 error: 'Dados inválidos',
                 message: 'O nome do projeto é obrigatório.'
             });
+        }
+
+        let validatedClientId: string | null = null;
+        if (clientId && typeof clientId === 'string') {
+            const clientExists = await prisma.clientBrandKit.findFirst({
+                where: { id: clientId, userId: req.user.id },
+                select: { id: true }
+            });
+            if (clientExists) {
+                validatedClientId = clientExists.id;
+            }
         }
 
         const sanitizedContent = await enforceWhiteLabelLimit(req.user.id, content);
@@ -34,7 +45,12 @@ export async function createProject(req: AuthRequest, res: Response) {
                 name,
                 shortDescription: shortDescription || '',
                 content: sanitizedContent,
-                userId: req.user.id
+                userId: req.user.id,
+                clientId: validatedClientId
+            },
+            include: {
+                client: { select: { id: true, name: true, niche: true } },
+                sessionFeedbacks: { orderBy: { sessionIndex: 'asc' } }
             }
         });
 
@@ -60,7 +76,11 @@ export async function getProjects(req: AuthRequest, res: Response) {
     try {
         const projects = await prisma.project.findMany({
             where: { userId: req.user.id },
-            orderBy: { updatedAt: 'desc' }
+            orderBy: { updatedAt: 'desc' },
+            include: {
+                client: { select: { id: true, name: true, niche: true } },
+                sessionFeedbacks: { orderBy: { sessionIndex: 'asc' } }
+            }
         });
 
         res.json(projects);
@@ -81,6 +101,10 @@ export async function getProjectById(req: AuthRequest, res: Response) {
             where: {
                 id: String(id),
                 userId: req.user.id
+            },
+            include: {
+                client: { select: { id: true, name: true, niche: true } },
+                sessionFeedbacks: { orderBy: { sessionIndex: 'asc' } }
             }
         });
 
@@ -104,7 +128,7 @@ export async function getProjectById(req: AuthRequest, res: Response) {
 export async function updateProject(req: AuthRequest, res: Response) {
     try {
         const { id } = req.params;
-        const { name, shortDescription, content } = req.body;
+        const { name, shortDescription, content, clientId } = req.body;
 
         const existingProject = await prisma.project.findFirst({
             where: {
@@ -120,6 +144,21 @@ export async function updateProject(req: AuthRequest, res: Response) {
             });
         }
 
+        let validatedClientId = existingProject.clientId;
+        if (clientId !== undefined) {
+            if (clientId === null || clientId === '') {
+                validatedClientId = null;
+            } else if (typeof clientId === 'string') {
+                const clientExists = await prisma.clientBrandKit.findFirst({
+                    where: { id: clientId, userId: req.user.id },
+                    select: { id: true }
+                });
+                if (clientExists) {
+                    validatedClientId = clientExists.id;
+                }
+            }
+        }
+
         let finalContent = content !== undefined ? content : existingProject.content;
         if (content !== undefined) {
             finalContent = await enforceWhiteLabelLimit(req.user.id, content);
@@ -130,7 +169,12 @@ export async function updateProject(req: AuthRequest, res: Response) {
             data: {
                 name: name !== undefined ? name : existingProject.name,
                 shortDescription: shortDescription !== undefined ? shortDescription : existingProject.shortDescription,
-                content: finalContent
+                content: finalContent,
+                clientId: validatedClientId
+            },
+            include: {
+                client: { select: { id: true, name: true, niche: true } },
+                sessionFeedbacks: { orderBy: { sessionIndex: 'asc' } }
             }
         });
 

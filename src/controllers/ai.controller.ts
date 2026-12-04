@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import { GoogleGenAI, Type } from '@google/genai';
 import { prisma } from '../lib/prisma.js';
+import { getEffectivePlanLimits } from '../lib/planLimits.js';
 
 const SYSTEM_INSTRUCTION_GENERATIVE = `Você é o Diretor Criativo de uma Agência de Social Media de Elite.
 Sua missão é transformar um briefing básico em um Planejamento Editorial Irrefutável e Estratégico.
@@ -11,6 +12,19 @@ Para Reels: Foque em vídeos dinâmicos com transições e sugestões de áudio 
 const SYSTEM_INSTRUCTION_STRUCTURAL = `Você é um Arquiteto Editorial focado em Organização e Clareza.
 Sua missão é pegar o texto bruto do usuário e organizar nas seções do layout profissional, sem alterar o sentido, apenas melhorando a fluidez e a hierarquia visual.
 NÃO invente novos temas. Seja fiel ao conteúdo fornecido, mas organize-o com perfeição.`;
+
+const SYSTEM_INSTRUCTION_DIAGNOSTIC = `Você é um Estrategista Sênior de Posicionamento Digital preparando um Mini-Dossiê de Diagnóstico Pré-Venda para uma reunião comercial de alto ticket (R$ 2.500 a R$ 5.000/mês).
+Sua missão é impressionar o cliente potencial na apresentação, provando visão estratégica imediata:
+- No campo 'title', crie um título executivo de Diagnóstico Editorial para o prospecto.
+- No campo 'subtitle', sintetize a oportunidade central de reposicionamento em 1 frase forte.
+- No campo 'positionPhrase', entregue a Tese Central de Posicionamento recomendada.
+- Em 'architecture':
+  - 'feeling': Diagnóstico da percepção atual vs. percepção desejada.
+  - 'pain': Os 3 principais gargalos invisíveis que fazem o perfil perder autoridade e vendas hoje.
+  - 'authority': O plano de diferenciação de 90 dias para dominar o nicho.
+- Em 'sessions': gere EXATAMENTE 3 pautas demonstrativas de altíssimo impacto (1 REELS de autoridade/quebra de padrão, 1 CARROSSEL de profundidade estratégica e 1 POST de conversão/prova de valor), mostrando exatamente como a marca vai soar e parecer após contratar a agência.
+- Em 'observation': escreva um Veredito Comercial direto e seguro, ideal para fechar a apresentação na reunião.
+Use português do Brasil, tom executivo, claro, sem clichês de marketing barato e SEM EMOJIS.`;
 
 const COMMON_RULES = `
 REGRAS DE OURO:
@@ -69,11 +83,29 @@ export async function generateEditorialDocument(req: Request, res: Response): Pr
             return;
         }
 
+        if (workflow === 'diagnostic' && (req as any).user?.id) {
+            const user = (req as any).userFull || await prisma.user.findUnique({
+                where: { id: (req as any).user.id },
+                include: { plan: true, role: true },
+            });
+            const limits = getEffectivePlanLimits(user);
+            if (!limits.canUseProFeatures) {
+                res.status(403).json({
+                    error: 'Recurso exclusivo Pro',
+                    message: 'O Modo Diagnóstico Pré-Venda está disponível nos planos Estrategista e Boutique.',
+                });
+                return;
+            }
+        }
+
         const ai = new GoogleGenAI({ apiKey });
 
-        const baseInstruction = workflow === 'generative'
-            ? SYSTEM_INSTRUCTION_GENERATIVE
-            : SYSTEM_INSTRUCTION_STRUCTURAL;
+        const baseInstruction =
+            workflow === 'diagnostic'
+                ? SYSTEM_INSTRUCTION_DIAGNOSTIC
+                : workflow === 'structural'
+                ? SYSTEM_INSTRUCTION_STRUCTURAL
+                : SYSTEM_INSTRUCTION_GENERATIVE;
 
         let finalInstruction = `${baseInstruction}\n${COMMON_RULES}`;
 
@@ -245,6 +277,163 @@ export async function generateEditorialDocument(req: Request, res: Response): Pr
         res.status(500).json({
             error: 'Erro no processamento da IA.',
             message: error.message
+        });
+    }
+}
+
+const ALLOWED_REFINE_FIELDS = new Set([
+    'hook',
+    'caption',
+    'theme',
+    'creativeDirection',
+    'strategicIntent',
+    'sceneSpeech',
+    'headline',
+    'observation',
+    'story',
+]);
+
+/**
+ * POST /api/ai/refine-block
+ * Edição Cirúrgica com IA: reescreve apenas um bloco/campo específico sem regenerar o documento inteiro.
+ */
+export async function refineEditorialBlock(req: Request, res: Response): Promise<void> {
+    try {
+        const userId = (req as any).user?.id;
+        const { fieldType, currentText, instruction, context } = req.body || {};
+
+        if (!fieldType || !ALLOWED_REFINE_FIELDS.has(String(fieldType))) {
+            res.status(400).json({ error: 'Tipo de bloco inválido para refinamento.' });
+            return;
+        }
+
+        if (!currentText || typeof currentText !== 'string' || !currentText.trim()) {
+            res.status(400).json({ error: 'Informe o texto atual do bloco para refinar.' });
+            return;
+        }
+
+        if (!instruction || typeof instruction !== 'string' || !instruction.trim()) {
+            res.status(400).json({ error: 'Informe a instrução de refinamento desejada.' });
+            return;
+        }
+
+        if (currentText.length > 6000 || instruction.length > 800) {
+            res.status(400).json({ error: 'Texto ou instrução excede o tamanho permitido.' });
+            return;
+        }
+
+        if (userId) {
+            const user = (req as any).userFull || await prisma.user.findUnique({
+                where: { id: userId },
+                include: { plan: true, role: true },
+            });
+            const limits = getEffectivePlanLimits(user);
+            if (!limits.canUseProFeatures) {
+                res.status(403).json({
+                    error: 'Recurso exclusivo Pro',
+                    message: 'A Edição Cirúrgica com IA por bloco está disponível nos planos Estrategista e Boutique.',
+                });
+                return;
+            }
+        }
+
+        const apiKey = process.env.GEMINI_API_KEY;
+        if (!apiKey) {
+            res.status(500).json({ error: 'Chave API GEMINI_API_KEY não configurada no servidor.' });
+            return;
+        }
+
+        const ai = new GoogleGenAI({ apiKey });
+
+        const fieldLabels: Record<string, string> = {
+            hook: 'Gancho de Atenção (0-3s de Reels)',
+            caption: 'Legenda Persuasiva de Post',
+            theme: 'Tema Central da Sessão',
+            creativeDirection: 'Direção de Arte / Briefing Criativo',
+            strategicIntent: 'Intenção Estratégica',
+            sceneSpeech: 'Locução / Fala de Cena de Reels',
+            headline: 'Headline de Capa / Card',
+            observation: 'Veredito do Diretor Criativo',
+            story: 'Sequência de Story',
+        };
+
+        const contextLines = [
+            context?.projectTitle ? `Projeto: ${String(context.projectTitle).slice(0, 200)}` : '',
+            context?.format ? `Formato: ${String(context.format).slice(0, 40)}` : '',
+            context?.theme ? `Tema da sessão: ${String(context.theme).slice(0, 240)}` : '',
+            context?.toneOfVoice ? `Tom de voz: ${String(context.toneOfVoice).slice(0, 160)}` : '',
+        ].filter(Boolean).join('\n');
+
+        const systemInstruction = `Você é um Diretor Criativo Sênior realizando uma edição cirúrgica em um único bloco de um planejamento editorial.
+REGRAS ESTRITAS:
+1. Retorne APENAS o texto final reescrito em JSON no campo "refinedText", sem explicações, sem aspas extras ao redor e SEM EMOJIS.
+2. Mantenha fidelidade ao contexto estratégico da marca, aplicando com precisão a instrução do usuário.
+3. Escreva em português do Brasil natural, elegante e pronto para publicação.`;
+
+        const prompt = `CAMPO EDITADO: ${fieldLabels[String(fieldType)] || fieldType}
+${contextLines ? `CONTEXTO:\n${contextLines}\n` : ''}
+TEXTO ATUAL:
+${currentText.trim()}
+
+INSTRUÇÃO DE AJUSTE:
+${instruction.trim()}`;
+
+        let responseText: string | null = null;
+        let successfulModel = '';
+        let lastError: any = null;
+
+        for (const modelName of CANDIDATE_MODELS) {
+            try {
+                const response = await withTimeout(
+                    ai.models.generateContent({
+                        model: modelName,
+                        contents: prompt,
+                        config: {
+                            systemInstruction,
+                            responseMimeType: 'application/json',
+                            responseSchema: {
+                                type: Type.OBJECT,
+                                properties: {
+                                    refinedText: { type: Type.STRING },
+                                },
+                                required: ['refinedText'],
+                            },
+                            temperature: 0.75,
+                        },
+                    }),
+                    30_000,
+                    modelName
+                );
+
+                if (response.text && response.text.trim()) {
+                    responseText = response.text;
+                    successfulModel = modelName;
+                    break;
+                }
+            } catch (err: any) {
+                lastError = err;
+                await new Promise((resolve) => setTimeout(resolve, 300));
+            }
+        }
+
+        if (!responseText) {
+            res.status(500).json({
+                error: 'Falha ao refinar bloco',
+                message: lastError?.message || 'Não foi possível refinar este bloco agora. Tente novamente.',
+            });
+            return;
+        }
+
+        const parsed = JSON.parse(responseText);
+        res.json({
+            refinedText: String(parsed.refinedText || '').trim(),
+            _meta: { modelUsed: successfulModel },
+        });
+    } catch (error: any) {
+        console.error('[AI Refine Error]', error);
+        res.status(500).json({
+            error: 'Erro ao refinar bloco com IA',
+            message: error.message,
         });
     }
 }
