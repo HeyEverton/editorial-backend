@@ -37,12 +37,21 @@ REGRAS DE OURO:
 7. REELS: Inclua sempre o campo 'transition' (ex: corte seco, zoom lento) e 'audioSuggestion' (ex: áudio em alta, trilha elegante).
 8. SEM EMOJIS: Não inclua emojis nem ícones pictóricos em nenhum título, texto, gancho, legenda ou instrução.`;
 
-// Lista de modelos oficiais suportados na API Gemini
+// Lista de modelos oficiais suportados na API Gemini (com override opcional via env GEMINI_MODEL)
 export const CANDIDATE_MODELS = [
-    'gemini-2.5-flash',
-    'gemini-2.5-flash-lite',
-    'gemini-2.0-flash'
+    'gemini-3.8-flash',
+    'gemini-3.6-flash',
+    'gemini-3.5-flash-lite',
+    'gemini-2.5-flash'
 ] as const;
+
+export function getCandidateModels(): string[] {
+    const envModel = process.env.GEMINI_MODEL?.trim();
+    if (envModel) {
+        return Array.from(new Set([envModel, ...CANDIDATE_MODELS]));
+    }
+    return [...CANDIDATE_MODELS];
+}
 
 export const MAX_RAW_TEXT_LENGTH = 15000;
 const MODEL_TIMEOUT_MS = 60_000;
@@ -207,7 +216,7 @@ export async function generateEditorialDocument(req: Request, res: Response): Pr
         let successfulModel = '';
 
         // Tentar sequencialmente os modelos com fallback automático contra rate limits / erros
-        for (const modelName of CANDIDATE_MODELS) {
+        for (const modelName of getCandidateModels()) {
             try {
                 console.log(`[AI Controller] Iniciando geração com modelo: ${modelName}`);
                 const response = await withTimeout(
@@ -382,7 +391,7 @@ ${instruction.trim()}`;
         let successfulModel = '';
         let lastError: any = null;
 
-        for (const modelName of CANDIDATE_MODELS) {
+        for (const modelName of getCandidateModels()) {
             try {
                 const response = await withTimeout(
                     ai.models.generateContent({

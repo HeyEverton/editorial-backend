@@ -336,9 +336,10 @@ test('applyBrandingRules libera assinaturas/marca d agua no Elite, libera tudo n
 // ─────────────────────────────────────────────────────────────
 test('AI Controller deve usar apenas modelos Gemini oficiais válidos e limitar rawText a 15000 caracteres', () => {
     assert.deepStrictEqual([...CANDIDATE_MODELS], [
+        'gemini-3.8-flash',
+        'gemini-3.6-flash',
+        'gemini-3.5-flash-lite',
         'gemini-2.5-flash',
-        'gemini-2.5-flash-lite',
-        'gemini-2.0-flash',
     ]);
     assert.strictEqual(MAX_RAW_TEXT_LENGTH, 15000);
 });
