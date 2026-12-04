@@ -5,6 +5,7 @@ import { AuthRequest } from '../middleware/auth.middleware.js';
 import { generateUlid } from '../lib/ulid.js';
 import { cleanPlainText } from '../lib/validators.js';
 import { getEffectivePlanLimits } from '../lib/planLimits.js';
+import { notifyAgencyViaWhatsApp } from '../services/whatsapp.service.js';
 
 function generateShareToken(): string {
   return crypto.randomBytes(18).toString('base64url');
@@ -240,7 +241,10 @@ export async function submitPublicSessionFeedback(req: Request, res: Response): 
 
     const project = await prisma.project.findUnique({
       where: { shareToken },
-      include: { sessionFeedbacks: true },
+      include: {
+        sessionFeedbacks: true,
+        client: { select: { name: true } },
+      },
     });
 
     if (!project || !project.shareEnabled) {
@@ -296,6 +300,21 @@ export async function submitPublicSessionFeedback(req: Request, res: Response): 
         approvalUpdatedAt: new Date(),
       },
     });
+
+    const clientLabel = project.client?.name ? ` (${project.client.name})` : '';
+    const reviewerLabel = cleanReviewer || 'Cliente';
+    if (nextOverallStatus === 'APPROVED') {
+      void notifyAgencyViaWhatsApp(
+        project.userId,
+        `RUNA: Pauta "${project.name}"${clientLabel} foi 100% APROVADA por ${reviewerLabel}. Todas as sessões estão liberadas para produção.`
+      );
+    } else if (status === 'REVISION') {
+      const commentSnippet = cleanComment ? ` Comentário: "${cleanComment.slice(0, 240)}"` : '';
+      void notifyAgencyViaWhatsApp(
+        project.userId,
+        `RUNA: Ajuste solicitado na Sessão ${String(idx + 1).padStart(2, '0')} do projeto "${project.name}"${clientLabel} por ${reviewerLabel}.${commentSnippet}`
+      );
+    }
 
     res.json({
       message:

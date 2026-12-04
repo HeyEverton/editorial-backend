@@ -49,7 +49,7 @@ export async function createProject(req: AuthRequest, res: Response) {
                 clientId: validatedClientId
             },
             include: {
-                client: { select: { id: true, name: true, niche: true } },
+                client: { select: { id: true, name: true, niche: true, whatsapp: true } },
                 sessionFeedbacks: { orderBy: { sessionIndex: 'asc' } }
             }
         });
@@ -78,7 +78,7 @@ export async function getProjects(req: AuthRequest, res: Response) {
             where: { userId: req.user.id },
             orderBy: { updatedAt: 'desc' },
             include: {
-                client: { select: { id: true, name: true, niche: true } },
+                client: { select: { id: true, name: true, niche: true, whatsapp: true } },
                 sessionFeedbacks: { orderBy: { sessionIndex: 'asc' } }
             }
         });
@@ -103,7 +103,7 @@ export async function getProjectById(req: AuthRequest, res: Response) {
                 userId: req.user.id
             },
             include: {
-                client: { select: { id: true, name: true, niche: true } },
+                client: { select: { id: true, name: true, niche: true, whatsapp: true } },
                 sessionFeedbacks: { orderBy: { sessionIndex: 'asc' } }
             }
         });
@@ -173,7 +173,7 @@ export async function updateProject(req: AuthRequest, res: Response) {
                 clientId: validatedClientId
             },
             include: {
-                client: { select: { id: true, name: true, niche: true } },
+                client: { select: { id: true, name: true, niche: true, whatsapp: true } },
                 sessionFeedbacks: { orderBy: { sessionIndex: 'asc' } }
             }
         });

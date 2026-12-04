@@ -12,6 +12,8 @@ import {
 import { CANDIDATE_MODELS, MAX_RAW_TEXT_LENGTH } from '../controllers/ai.controller.js';
 import { resolvePlanSlugAlias, getMaxClientsForPlanSlug } from '../lib/planCatalog.js';
 import { computeOverallApprovalStatus } from '../controllers/review.controller.js';
+import { normalizeBrPhone, buildWhatsAppLink } from '../services/whatsapp.service.js';
+import { getSeasonalOpportunities, BRAZILIAN_SEASONALITY } from '../lib/brazilianSeasonality.js';
 
 // ─────────────────────────────────────────────────────────────
 // REGRESSION TEST: SEC-09 - Sanitização de Strings contra XSS
@@ -382,4 +384,50 @@ test('computeOverallApprovalStatus calcula corretamente APPROVED, CHANGES_REQUES
         ]),
         'PENDING_REVIEW'
     );
+});
+
+// ─────────────────────────────────────────────────────────────
+// PHASE 2 TESTS: WhatsApp Automation & Radar Sazonal Brasileiro
+// ─────────────────────────────────────────────────────────────
+test('normalizeBrPhone limpa pontuação e adiciona DDI 55 em telefones BR de 10-11 dígitos', () => {
+    assert.strictEqual(normalizeBrPhone('(11) 99999-8888'), '5511999998888');
+    assert.strictEqual(normalizeBrPhone('11 3333-4444'), '551133334444');
+    assert.strictEqual(normalizeBrPhone('+55 (21) 98765-4321'), '5521987654321');
+    assert.strictEqual(normalizeBrPhone('011 91234-5678'), '5511912345678');
+    assert.strictEqual(normalizeBrPhone(''), '');
+    assert.strictEqual(normalizeBrPhone(null), '');
+    assert.strictEqual(normalizeBrPhone(undefined), '');
+});
+
+test('buildWhatsAppLink gera link wa.me com número normalizado e mensagem codificada', () => {
+    const link = buildWhatsAppLink('(11) 98888-7777', 'Olá Dra. Camila! Sua pauta está pronta.');
+    assert.strictEqual(
+        link,
+        'https://wa.me/5511988887777?text=Ol%C3%A1%20Dra.%20Camila!%20Sua%20pauta%20est%C3%A1%20pronta.'
+    );
+
+    const noPhoneLink = buildWhatsAppLink('', 'Mensagem sem telefone');
+    assert.strictEqual(noPhoneLink, 'https://wa.me/?text=Mensagem%20sem%20telefone');
+});
+
+test('getSeasonalOpportunities cobre todos os 12 meses e prioriza datas específicas do nicho', () => {
+    // Todos os 12 meses devem ter ao menos 2 oportunidades cadastradas
+    for (let month = 1; month <= 12; month++) {
+        const monthly = getSeasonalOpportunities(month);
+        assert.ok(monthly.length >= 2, `Mês ${month} deveria ter pelo menos 2 oportunidades`);
+        assert.ok(monthly.every((item) => item.month === month));
+    }
+
+    // Filtro por nicho (Direito em Agosto -> Dia da Advocacia deve aparecer em destaque)
+    const agostoDireito = getSeasonalOpportunities(8, 'Direito / Advocacia');
+    assert.ok(agostoDireito.length >= 1);
+    assert.strictEqual(agostoDireito[0].id, 'ago-dia-advogado');
+
+    // Filtro por nicho (Saúde em Outubro -> Outubro Rosa / Dia do Médico)
+    const outubroSaude = getSeasonalOpportunities(10, 'Clínica Médica');
+    assert.ok(outubroSaude.some((item) => item.id === 'out-dia-medico'));
+    assert.ok(outubroSaude.some((item) => item.id === 'out-rosa'));
+
+    // Sem filtros retorna catálogo completo ordenado
+    assert.strictEqual(getSeasonalOpportunities().length, BRAZILIAN_SEASONALITY.length);
 });

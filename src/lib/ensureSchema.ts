@@ -78,6 +78,10 @@ export async function ensureRunaSchema(): Promise<void> {
       \`agencySignature\` VARCHAR(191) NULL,
       \`companyName\` VARCHAR(191) NULL,
       \`notes\` TEXT NULL,
+      \`whatsapp\` VARCHAR(191) NULL,
+      \`brandVoiceSamples\` LONGTEXT NULL,
+      \`brandVoiceForbidden\` TEXT NULL,
+      \`brandVoiceDna\` TEXT NULL,
       \`createdAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
       \`updatedAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
       PRIMARY KEY (\`id\`),
@@ -85,7 +89,7 @@ export async function ensureRunaSchema(): Promise<void> {
     ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
   `);
 
-  // 2. Criar tabela ProjectSessionFeedback (Aprovação por Sessão) se não existir
+  // 2. Criar tabela ProjectSessionFeedback (Aprovação e Produção por Sessão) se não existir
   await prisma.$executeRawUnsafe(`
     CREATE TABLE IF NOT EXISTS \`ProjectSessionFeedback\` (
       \`id\` VARCHAR(191) NOT NULL,
@@ -94,6 +98,8 @@ export async function ensureRunaSchema(): Promise<void> {
       \`status\` VARCHAR(191) NOT NULL DEFAULT 'PENDING',
       \`comment\` TEXT NULL,
       \`reviewerName\` VARCHAR(191) NULL,
+      \`productionStatus\` VARCHAR(191) NOT NULL DEFAULT 'TODO',
+      \`rawAssetUrl\` TEXT NULL,
       \`createdAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
       \`updatedAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
       UNIQUE INDEX \`ProjectSessionFeedback_projectId_sessionIndex_key\` (\`projectId\`, \`sessionIndex\`),
@@ -101,33 +107,94 @@ export async function ensureRunaSchema(): Promise<void> {
     ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
   `);
 
-  // 3. Adicionar novas colunas em Project de forma idempotente (sem DROP)
-  const projectColumns: Array<{ name: string; definition: string }> = [
-    { name: 'clientId', definition: 'VARCHAR(191) NULL' },
-    { name: 'shareToken', definition: 'VARCHAR(191) NULL' },
-    { name: 'shareEnabled', definition: 'BOOLEAN NOT NULL DEFAULT false' },
-    { name: 'approvalStatus', definition: "VARCHAR(191) NOT NULL DEFAULT 'DRAFT'" },
-    { name: 'approvalUpdatedAt', definition: 'DATETIME(3) NULL' },
+  // 3. Criar tabela ClientBriefing (Portal de Briefing & Check-in Mensal) se não existir
+  await prisma.$executeRawUnsafe(`
+    CREATE TABLE IF NOT EXISTS \`ClientBriefing\` (
+      \`id\` VARCHAR(191) NOT NULL,
+      \`userId\` VARCHAR(191) NOT NULL,
+      \`clientId\` VARCHAR(191) NULL,
+      \`token\` VARCHAR(191) NOT NULL,
+      \`type\` VARCHAR(191) NOT NULL DEFAULT 'ONBOARDING',
+      \`status\` VARCHAR(191) NOT NULL DEFAULT 'PENDING',
+      \`title\` VARCHAR(191) NOT NULL,
+      \`responses\` JSON NULL,
+      \`audioTranscript\` LONGTEXT NULL,
+      \`submittedByName\` VARCHAR(191) NULL,
+      \`submittedAt\` DATETIME(3) NULL,
+      \`createdAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+      \`updatedAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),
+      UNIQUE INDEX \`ClientBriefing_token_key\` (\`token\`),
+      INDEX \`ClientBriefing_userId_idx\` (\`userId\`),
+      INDEX \`ClientBriefing_clientId_idx\` (\`clientId\`),
+      PRIMARY KEY (\`id\`)
+    ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+  `);
+
+  // 4. Adicionar novas colunas em tabelas existentes de forma idempotente (sem DROP)
+  const additiveColumns: Array<{ table: string; name: string; definition: string }> = [
+    // User (WhatsApp Evolution API)
+    { table: 'User', name: 'whatsappApiUrl', definition: 'VARCHAR(191) NULL' },
+    { table: 'User', name: 'whatsappApiKey', definition: 'VARCHAR(191) NULL' },
+    { table: 'User', name: 'whatsappInstance', definition: 'VARCHAR(191) NULL' },
+    { table: 'User', name: 'whatsappNotifyPhone', definition: 'VARCHAR(191) NULL' },
+
+    // ClientBrandKit (WhatsApp + Brand Voice DNA)
+    { table: 'ClientBrandKit', name: 'whatsapp', definition: 'VARCHAR(191) NULL' },
+    { table: 'ClientBrandKit', name: 'brandVoiceSamples', definition: 'LONGTEXT NULL' },
+    { table: 'ClientBrandKit', name: 'brandVoiceForbidden', definition: 'TEXT NULL' },
+    { table: 'ClientBrandKit', name: 'brandVoiceDna', definition: 'TEXT NULL' },
+
+    // Project (Cofre, Aprovação, Proposta Interativa e Handoff de Produção)
+    { table: 'Project', name: 'clientId', definition: 'VARCHAR(191) NULL' },
+    { table: 'Project', name: 'shareToken', definition: 'VARCHAR(191) NULL' },
+    { table: 'Project', name: 'shareEnabled', definition: 'BOOLEAN NOT NULL DEFAULT false' },
+    { table: 'Project', name: 'approvalStatus', definition: "VARCHAR(191) NOT NULL DEFAULT 'DRAFT'" },
+    { table: 'Project', name: 'approvalUpdatedAt', definition: 'DATETIME(3) NULL' },
+    { table: 'Project', name: 'proposalToken', definition: 'VARCHAR(191) NULL' },
+    { table: 'Project', name: 'proposalEnabled', definition: 'BOOLEAN NOT NULL DEFAULT false' },
+    { table: 'Project', name: 'proposalStatus', definition: "VARCHAR(191) NOT NULL DEFAULT 'DRAFT'" },
+    { table: 'Project', name: 'proposalPackages', definition: 'JSON NULL' },
+    { table: 'Project', name: 'proposalAcceptedPackage', definition: 'VARCHAR(191) NULL' },
+    { table: 'Project', name: 'proposalAcceptedBy', definition: 'VARCHAR(191) NULL' },
+    { table: 'Project', name: 'proposalAcceptedAt', definition: 'DATETIME(3) NULL' },
+    { table: 'Project', name: 'proposalViewsCount', definition: 'INTEGER NOT NULL DEFAULT 0' },
+    { table: 'Project', name: 'proposalTotalSeconds', definition: 'INTEGER NOT NULL DEFAULT 0' },
+    { table: 'Project', name: 'proposalLastViewedAt', definition: 'DATETIME(3) NULL' },
+    { table: 'Project', name: 'productionToken', definition: 'VARCHAR(191) NULL' },
+    { table: 'Project', name: 'productionEnabled', definition: 'BOOLEAN NOT NULL DEFAULT false' },
+
+    // ProjectSessionFeedback (Status de Produção & Link de Brutos)
+    { table: 'ProjectSessionFeedback', name: 'productionStatus', definition: "VARCHAR(191) NOT NULL DEFAULT 'TODO'" },
+    { table: 'ProjectSessionFeedback', name: 'rawAssetUrl', definition: 'TEXT NULL' },
   ];
 
-  for (const col of projectColumns) {
-    if (!(await columnExists('Project', col.name))) {
+  for (const col of additiveColumns) {
+    if (!(await columnExists(col.table, col.name))) {
       await prisma.$executeRawUnsafe(
-        `ALTER TABLE \`Project\` ADD COLUMN \`${col.name}\` ${col.definition}`
+        `ALTER TABLE \`${col.table}\` ADD COLUMN \`${col.name}\` ${col.definition}`
       );
-      console.log(`[SCHEMA] Coluna Project.${col.name} adicionada.`);
+      console.log(`[SCHEMA] Coluna ${col.table}.${col.name} adicionada.`);
     }
   }
 
-  // 4. Garantir índice único Project_shareToken_key
-  if (!(await indexExists('Project', 'Project_shareToken_key'))) {
-    await prisma.$executeRawUnsafe(
-      `ALTER TABLE \`Project\` ADD UNIQUE INDEX \`Project_shareToken_key\` (\`shareToken\`)`
-    );
-    console.log('[SCHEMA] Índice Project_shareToken_key criado.');
+  // 5. Garantir índices únicos de forma idempotente
+  const uniqueIndexes: Array<{ table: string; name: string; column: string }> = [
+    { table: 'Project', name: 'Project_shareToken_key', column: 'shareToken' },
+    { table: 'Project', name: 'Project_proposalToken_key', column: 'proposalToken' },
+    { table: 'Project', name: 'Project_productionToken_key', column: 'productionToken' },
+    { table: 'ClientBriefing', name: 'ClientBriefing_token_key', column: 'token' },
+  ];
+
+  for (const idx of uniqueIndexes) {
+    if (!(await indexExists(idx.table, idx.name))) {
+      await prisma.$executeRawUnsafe(
+        `ALTER TABLE \`${idx.table}\` ADD UNIQUE INDEX \`${idx.name}\` (\`${idx.column}\`)`
+      );
+      console.log(`[SCHEMA] Índice ${idx.name} criado.`);
+    }
   }
 
-  // 5. Garantir FKs das novas tabelas/colunas de forma idempotente
+  // 6. Garantir FKs das novas tabelas/colunas de forma idempotente
   const foreignKeys: Array<{ table: string; name: string; sql: string }> = [
     {
       table: 'ClientBrandKit',
@@ -143,6 +210,16 @@ export async function ensureRunaSchema(): Promise<void> {
       table: 'ProjectSessionFeedback',
       name: 'ProjectSessionFeedback_projectId_fkey',
       sql: 'ALTER TABLE `ProjectSessionFeedback` ADD CONSTRAINT `ProjectSessionFeedback_projectId_fkey` FOREIGN KEY (`projectId`) REFERENCES `Project`(`id`) ON DELETE CASCADE ON UPDATE CASCADE',
+    },
+    {
+      table: 'ClientBriefing',
+      name: 'ClientBriefing_userId_fkey',
+      sql: 'ALTER TABLE `ClientBriefing` ADD CONSTRAINT `ClientBriefing_userId_fkey` FOREIGN KEY (`userId`) REFERENCES `User`(`id`) ON DELETE CASCADE ON UPDATE CASCADE',
+    },
+    {
+      table: 'ClientBriefing',
+      name: 'ClientBriefing_clientId_fkey',
+      sql: 'ALTER TABLE `ClientBriefing` ADD CONSTRAINT `ClientBriefing_clientId_fkey` FOREIGN KEY (`clientId`) REFERENCES `ClientBrandKit`(`id`) ON DELETE SET NULL ON UPDATE CASCADE',
     },
   ];
 

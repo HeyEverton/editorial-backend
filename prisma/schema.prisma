@@ -25,6 +25,10 @@ model User {
   asaasSubscriptionId  String?
   subscriptionStatus   String?              @default("INACTIVE")
   subscriptionDueDate  DateTime?
+  whatsappApiUrl       String?
+  whatsappApiKey       String?
+  whatsappInstance     String?
+  whatsappNotifyPhone  String?
   createdAt            DateTime             @default(now())
   updatedAt            DateTime             @updatedAt
   role                 Role?                @relation(fields: [roleId], references: [id])
@@ -33,6 +37,7 @@ model User {
   paymentTransactions  PaymentTransaction[]
   projects             Project[]
   clients              ClientBrandKit[]
+  briefings            ClientBriefing[]
 }
 
 model Plan {
@@ -146,42 +151,82 @@ model ClientBrandKit {
   designerSignature    String?
   agencySignature      String?
   companyName          String?
-  notes                String?   @db.Text
-  createdAt            DateTime  @default(now())
-  updatedAt            DateTime  @updatedAt
-  user                 User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  notes                String?          @db.Text
+  whatsapp             String?
+  brandVoiceSamples    String?          @db.LongText
+  brandVoiceForbidden  String?          @db.Text
+  brandVoiceDna        String?          @db.Text
+  createdAt            DateTime         @default(now())
+  updatedAt            DateTime         @updatedAt
+  user                 User             @relation(fields: [userId], references: [id], onDelete: Cascade)
   projects             Project[]
+  briefings            ClientBriefing[]
 }
 
 model Project {
-  id                String                   @id
-  userId            String
-  clientId          String?
-  name              String
-  shortDescription  String                   @default("")
-  content           Json
-  shareToken        String?                  @unique
-  shareEnabled      Boolean                  @default(false)
-  approvalStatus    String                   @default("DRAFT")
-  approvalUpdatedAt DateTime?
-  createdAt         DateTime                 @default(now())
-  updatedAt         DateTime                 @updatedAt
-  user              User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
-  client            ClientBrandKit?          @relation(fields: [clientId], references: [id], onDelete: SetNull)
-  sessionFeedbacks  ProjectSessionFeedback[]
+  id                      String                   @id
+  userId                  String
+  clientId                String?
+  name                    String
+  shortDescription        String                   @default("")
+  content                 Json
+  shareToken              String?                  @unique
+  shareEnabled            Boolean                  @default(false)
+  approvalStatus          String                   @default("DRAFT")
+  approvalUpdatedAt       DateTime?
+  proposalToken           String?                  @unique
+  proposalEnabled         Boolean                  @default(false)
+  proposalStatus          String                   @default("DRAFT")
+  proposalPackages        Json?
+  proposalAcceptedPackage String?
+  proposalAcceptedBy      String?
+  proposalAcceptedAt      DateTime?
+  proposalViewsCount      Int                      @default(0)
+  proposalTotalSeconds    Int                      @default(0)
+  proposalLastViewedAt    DateTime?
+  productionToken         String?                  @unique
+  productionEnabled       Boolean                  @default(false)
+  createdAt               DateTime                 @default(now())
+  updatedAt               DateTime                 @updatedAt
+  user                    User                     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  client                  ClientBrandKit?          @relation(fields: [clientId], references: [id], onDelete: SetNull)
+  sessionFeedbacks        ProjectSessionFeedback[]
 }
 
 model ProjectSessionFeedback {
-  id           String   @id
-  projectId    String
-  sessionIndex Int
-  status       String   @default("PENDING")
-  comment      String?  @db.Text
-  reviewerName String?
-  createdAt    DateTime @default(now())
-  updatedAt    DateTime @updatedAt
-  project      Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  id               String   @id
+  projectId        String
+  sessionIndex     Int
+  status           String   @default("PENDING")
+  comment          String?  @db.Text
+  reviewerName     String?
+  productionStatus String   @default("TODO")
+  rawAssetUrl      String?  @db.Text
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+  project          Project  @relation(fields: [projectId], references: [id], onDelete: Cascade)
 
   @@unique([projectId, sessionIndex])
+}
+
+model ClientBriefing {
+  id              String          @id
+  userId          String
+  clientId        String?
+  token           String          @unique
+  type            String          @default("ONBOARDING")
+  status          String          @default("PENDING")
+  title           String
+  responses       Json?
+  audioTranscript String?         @db.LongText
+  submittedByName String?
+  submittedAt     DateTime?
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+  user            User            @relation(fields: [userId], references: [id], onDelete: Cascade)
+  client          ClientBrandKit? @relation(fields: [clientId], references: [id], onDelete: SetNull)
+
+  @@index([userId])
+  @@index([clientId])
 }
 

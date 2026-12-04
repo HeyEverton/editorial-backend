@@ -5,6 +5,7 @@ import { generateUlid } from '../lib/ulid.js';
 import { cleanPlainText } from '../lib/validators.js';
 import { ensureMonthlyGenerationReset, getEffectivePlanLimits } from '../lib/planLimits.js';
 import { emailService } from '../services/email.service.js';
+import { sendWhatsAppMessage } from '../services/whatsapp.service.js';
 import dotenv from 'dotenv';
 import { Request, Response } from 'express';
 import { AuthRequest, JWT_SECRET } from '../middleware/auth.middleware.js';
@@ -12,6 +13,12 @@ import { AuthRequest, JWT_SECRET } from '../middleware/auth.middleware.js';
 dotenv.config();
 
 const SALT_ROUNDS = 10;
+
+function maskSecret(secret?: string | null): string {
+    if (!secret) return '';
+    if (secret.length <= 6) return '****';
+    return `${secret.slice(0, 2)}****${secret.slice(-4)}`;
+}
 
 async function getUserPayload(userId: string) {
     const [user, totalProjects] = await Promise.all([
@@ -76,7 +83,13 @@ async function getUserPayload(userId: string) {
         } : null,
         billingCycle: user.billingCycle,
         generationsThisMonth: user.generationsThisMonth,
-        totalProjects
+        totalProjects,
+        whatsappApiUrl: user.whatsappApiUrl || '',
+        whatsappApiKey: maskSecret(user.whatsappApiKey),
+        hasWhatsappApiKey: Boolean(user.whatsappApiKey),
+        whatsappInstance: user.whatsappInstance || '',
+        whatsappNotifyPhone: user.whatsappNotifyPhone || '',
+        whatsappConfigured: Boolean(user.whatsappApiUrl && user.whatsappApiKey && user.whatsappInstance)
     };
 }
 
@@ -238,13 +251,53 @@ export async function verifyToken(req: AuthRequest, res: Response) {
 export async function updateProfile(req: AuthRequest, res: Response) {
     try {
         const userId = req.user.id;
-        const { nome, email, phone, cpf, senha } = req.body;
+        const {
+            nome,
+            email,
+            phone,
+            cpf,
+            senha,
+            whatsappApiUrl,
+            whatsappApiKey,
+            whatsappInstance,
+            whatsappNotifyPhone
+        } = req.body;
 
         const updateData: any = {};
 
         if (nome !== undefined) updateData.name = cleanPlainText(nome);
         if (phone !== undefined) updateData.phone = phone;
         if (cpf !== undefined) updateData.cpf = cpf;
+
+        if (whatsappApiUrl !== undefined) {
+            const cleanUrl = String(whatsappApiUrl || '').trim().slice(0, 191);
+            if (cleanUrl && !/^https?:\/\//i.test(cleanUrl)) {
+                return res.status(400).json({
+                    error: 'URL da Evolution API inválida',
+                    message: 'A URL da Evolution API deve começar com http:// ou https://.'
+                });
+            }
+            updateData.whatsappApiUrl = cleanUrl || null;
+        }
+
+        if (whatsappApiKey !== undefined) {
+            const rawKey = String(whatsappApiKey || '').trim().slice(0, 191);
+            if (!rawKey) {
+                updateData.whatsappApiKey = null;
+            } else if (!rawKey.includes('****')) {
+                updateData.whatsappApiKey = rawKey;
+            }
+        }
+
+        if (whatsappInstance !== undefined) {
+            const cleanInstance = cleanPlainText(String(whatsappInstance || '')).slice(0, 120);
+            updateData.whatsappInstance = cleanInstance || null;
+        }
+
+        if (whatsappNotifyPhone !== undefined) {
+            const cleanNotifyPhone = cleanPlainText(String(whatsappNotifyPhone || '')).slice(0, 40);
+            updateData.whatsappNotifyPhone = cleanNotifyPhone || null;
+        }
 
         if (email) {
             const normalizedEmail = String(email).trim().toLowerCase();
@@ -528,5 +581,59 @@ export async function resetPassword(req: Request, res: Response) {
     } catch (error: any) {
         console.error('[resetPassword Error]', error);
         return res.status(500).json({ error: 'Erro ao redefinir a senha.' });
+    }
+}
+
+/**
+ * POST /api/whatsapp/send
+ * Dispara mensagem de WhatsApp via Evolution API configurada pelo usuário ou retorna link wa.me de fallback.
+ */
+export async function sendWhatsAppManual(req: AuthRequest, res: Response) {
+    try {
+        const userId = req.user?.id;
+        if (!userId) {
+            return res.status(401).json({ error: 'Usuário não autenticado.' });
+        }
+
+        const { toPhone, message, text } = req.body || {};
+        const rawMessage = message !== undefined ? message : text;
+        const cleanMessage = typeof rawMessage === 'string' ? rawMessage.trim().slice(0, 4000) : '';
+        const cleanPhone = typeof toPhone === 'string' ? toPhone.trim() : '';
+
+        if (!cleanPhone) {
+            return res.status(400).json({ error: 'Informe o número de WhatsApp do destinatário.' });
+        }
+
+        if (!cleanMessage) {
+            return res.status(400).json({ error: 'Informe a mensagem a ser enviada.' });
+        }
+
+        const user = await prisma.user.findUnique({
+            where: { id: userId },
+            select: {
+                whatsappApiUrl: true,
+                whatsappApiKey: true,
+                whatsappInstance: true,
+            },
+        });
+
+        if (!user) {
+            return res.status(404).json({ error: 'Usuário não encontrado.' });
+        }
+
+        const result = await sendWhatsAppMessage(
+            {
+                apiUrl: user.whatsappApiUrl,
+                apiKey: user.whatsappApiKey,
+                instance: user.whatsappInstance,
+            },
+            cleanPhone,
+            cleanMessage
+        );
+
+        return res.json(result);
+    } catch (error: any) {
+        console.error('[sendWhatsAppManual Error]', error);
+        return res.status(500).json({ error: 'Erro interno ao enviar mensagem de WhatsApp.' });
     }
 }

@@ -69,9 +69,93 @@ function withTimeout<T>(promise: Promise<T>, ms: number, modelName: string): Pro
     });
 }
 
+async function buildStrategicPromptAddons(params: {
+    userId?: string;
+    clientId?: unknown;
+    avoidThemes?: unknown;
+    seasonalDates?: unknown;
+}): Promise<string> {
+    const sections: string[] = [];
+
+    if (params.userId && typeof params.clientId === 'string' && params.clientId.trim()) {
+        const client = await prisma.clientBrandKit.findFirst({
+            where: { id: params.clientId.trim(), userId: params.userId },
+            select: {
+                name: true,
+                toneOfVoice: true,
+                brandVoiceDna: true,
+                brandVoiceForbidden: true,
+                brandVoiceSamples: true,
+            },
+        });
+
+        if (client) {
+            const voiceParts: string[] = [];
+            if (client.brandVoiceDna && client.brandVoiceDna.trim()) {
+                voiceParts.push(client.brandVoiceDna.trim().slice(0, 3000));
+            } else if (client.toneOfVoice && client.toneOfVoice.trim()) {
+                voiceParts.push(`Tom de voz da marca: ${client.toneOfVoice.trim().slice(0, 180)}`);
+            }
+
+            if (client.brandVoiceSamples && client.brandVoiceSamples.trim()) {
+                voiceParts.push(
+                    `Amostras reais de escrita da marca (emule o ritmo e vocabulário natural sem copiar literalmente):\n${client.brandVoiceSamples.trim().slice(0, 1800)}`
+                );
+            }
+
+            if (voiceParts.length > 0) {
+                sections.push(
+                    `DNA DE VOZ REAL DA MARCA (${client.name}):\n${voiceParts.join('\n\n')}`
+                );
+            }
+
+            if (client.brandVoiceForbidden && client.brandVoiceForbidden.trim()) {
+                sections.push(
+                    `TERMOS PROIBIDOS (NUNCA USE ESTAS PALAVRAS OU EXPRESSÕES):\n${client.brandVoiceForbidden.trim().slice(0, 1200)}`
+                );
+            }
+        }
+    }
+
+    if (Array.isArray(params.avoidThemes)) {
+        const cleanAvoid = params.avoidThemes
+            .map((item) => (typeof item === 'string' ? item.trim().slice(0, 160) : ''))
+            .filter(Boolean)
+            .slice(0, 30);
+
+        if (cleanAvoid.length > 0) {
+            sections.push(
+                `TEMAS JÁ PUBLICADOS NO MÊS ANTERIOR (NÃO REPETIR):\n- ${cleanAvoid.join('\n- ')}`
+            );
+        }
+    }
+
+    if (Array.isArray(params.seasonalDates)) {
+        const cleanSeasonal = params.seasonalDates
+            .map((item) => (typeof item === 'string' ? item.trim().slice(0, 260) : ''))
+            .filter(Boolean)
+            .slice(0, 10);
+
+        if (cleanSeasonal.length > 0) {
+            sections.push(
+                `OPORTUNIDADES SAZONAIS BRASILEIRAS SELECIONADAS (INTEGRE COM ÂNGULO SOFISTICADO, SEM CLICHÊS):\n- ${cleanSeasonal.join('\n- ')}`
+            );
+        }
+    }
+
+    return sections.length > 0 ? `\n\n${sections.join('\n\n')}` : '';
+}
+
 export async function generateEditorialDocument(req: Request, res: Response): Promise<void> {
     try {
-        const { rawText, referenceContext, workflow = 'generative' } = req.body;
+        const {
+            rawText,
+            referenceContext,
+            workflow = 'generative',
+            clientId,
+            avoidThemes,
+            seasonalDates,
+        } = req.body;
 
         if (!rawText || typeof rawText !== 'string' || !rawText.trim()) {
             res.status(400).json({ error: 'O campo rawText é obrigatório.' });
@@ -120,6 +204,16 @@ export async function generateEditorialDocument(req: Request, res: Response): Pr
 
         if (referenceContext && typeof referenceContext === 'string' && referenceContext.trim()) {
             finalInstruction += `\n\nREFERÊNCIA DE ESTILO:\n${referenceContext}`;
+        }
+
+        const strategicAddons = await buildStrategicPromptAddons({
+            userId: (req as any).user?.id,
+            clientId,
+            avoidThemes,
+            seasonalDates,
+        });
+        if (strategicAddons) {
+            finalInstruction += strategicAddons;
         }
 
         const schemaConfig = {
@@ -309,7 +403,15 @@ const ALLOWED_REFINE_FIELDS = new Set([
 export async function refineEditorialBlock(req: Request, res: Response): Promise<void> {
     try {
         const userId = (req as any).user?.id;
-        const { fieldType, currentText, instruction, context } = req.body || {};
+        const {
+            fieldType,
+            currentText,
+            instruction,
+            context,
+            clientId,
+            avoidThemes,
+            seasonalDates,
+        } = req.body || {};
 
         if (!fieldType || !ALLOWED_REFINE_FIELDS.has(String(fieldType))) {
             res.status(400).json({ error: 'Tipo de bloco inválido para refinamento.' });
@@ -373,11 +475,18 @@ export async function refineEditorialBlock(req: Request, res: Response): Promise
             context?.toneOfVoice ? `Tom de voz: ${String(context.toneOfVoice).slice(0, 160)}` : '',
         ].filter(Boolean).join('\n');
 
+        const strategicAddons = await buildStrategicPromptAddons({
+            userId,
+            clientId: clientId || context?.clientId,
+            avoidThemes,
+            seasonalDates,
+        });
+
         const systemInstruction = `Você é um Diretor Criativo Sênior realizando uma edição cirúrgica em um único bloco de um planejamento editorial.
 REGRAS ESTRITAS:
 1. Retorne APENAS o texto final reescrito em JSON no campo "refinedText", sem explicações, sem aspas extras ao redor e SEM EMOJIS.
 2. Mantenha fidelidade ao contexto estratégico da marca, aplicando com precisão a instrução do usuário.
-3. Escreva em português do Brasil natural, elegante e pronto para publicação.`;
+3. Escreva em português do Brasil natural, elegante e pronto para publicação.${strategicAddons}`;
 
         const prompt = `CAMPO EDITADO: ${fieldLabels[String(fieldType)] || fieldType}
 ${contextLines ? `CONTEXTO:\n${contextLines}\n` : ''}

@@ -5,7 +5,7 @@ import rateLimit from 'express-rate-limit';
 import dotenv from 'dotenv';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { register, login, verifyToken, updateProfile, getUserAnalytics, resetPassword, forgotPassword } from './controllers/auth.controller.js';
+import { register, login, verifyToken, updateProfile, getUserAnalytics, resetPassword, forgotPassword, sendWhatsAppManual } from './controllers/auth.controller.js';
 import { authenticateToken, optionalAuthenticateToken } from './middleware/auth.middleware.js';
 import { checkPermission, checkPlanLimits } from './middleware/rbac.middleware.js';
 import {
@@ -37,7 +37,9 @@ import {
     getClientById,
     createClient,
     updateClient,
-    deleteClient
+    deleteClient,
+    extractBrandVoiceDna,
+    getClientPreviousThemes
 } from './controllers/client.controller.js';
 import {
     toggleProjectShare,
@@ -45,6 +47,28 @@ import {
     getPublicReview,
     submitPublicSessionFeedback
 } from './controllers/review.controller.js';
+import {
+    listBriefings,
+    createBriefingLink,
+    markBriefingConverted,
+    deleteBriefing,
+    getPublicBriefing,
+    transcribePublicBriefingAudio,
+    submitPublicBriefing
+} from './controllers/briefing.controller.js';
+import {
+    configureProjectProposal,
+    convertProposalToClient,
+    getPublicProposal,
+    pingPublicProposalView,
+    acceptPublicProposal
+} from './controllers/proposal.controller.js';
+import {
+    configureProjectProduction,
+    getPublicProduction,
+    updatePublicProductionStatus
+} from './controllers/production.controller.js';
+import { getSeasonalOpportunities } from './lib/brazilianSeasonality.js';
 import { ensurePlanCatalogSynced } from './lib/planCatalog.js';
 import { ensureRunaSchema } from './lib/ensureSchema.js';
 import {
@@ -101,7 +125,7 @@ app.use(cors({
     credentials: true
 }));
 
-app.use(express.json({ limit: '5mb' }));
+app.use(express.json({ limit: '6mb' }));
 
 // Rate Limiters para rotas sensíveis
 const authRateLimiter = rateLimit({
@@ -182,18 +206,51 @@ const publicFeedbackRateLimiter = rateLimit({
     }
 });
 
+const publicBriefingAudioRateLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+        error: 'Limite de transcrições atingido',
+        message: 'Muitas solicitações de transcrição em pouco tempo. Aguarde alguns minutos e tente novamente.'
+    }
+});
+
+/* ── WHATSAPP AUTOMATION & RADAR SAZONAL BR ── */
+app.post('/api/whatsapp/send', authenticateToken, sendWhatsAppManual);
+app.get('/api/seasonality', authenticateToken, (req: Request, res: Response) => {
+    const rawMonth = req.query.month !== undefined ? Number(req.query.month) : undefined;
+    const month = rawMonth !== undefined && Number.isInteger(rawMonth) ? rawMonth : undefined;
+    const niche = typeof req.query.niche === 'string' ? req.query.niche : undefined;
+    const opportunities = getSeasonalOpportunities(month, niche);
+    res.json({ opportunities });
+});
+
 /* ── IA E GERAÇÃO DE CONTEÚDO ── */
 app.post('/api/ai/generate', aiRateLimiter, authenticateToken, checkPermission('create', 'ai'), checkPlanLimits('generate_ai'), generateEditorialDocument);
 app.post('/api/ai/refine-block', aiRateLimiter, authenticateToken, checkPermission('create', 'ai'), refineEditorialBlock);
 
-/* ── COFRE DE CLIENTES (BRAND KITS PERSISTENTES) ── */
+/* ── COFRE DE CLIENTES (BRAND KITS PERSISTENTES + BRAND VOICE DNA) ── */
 app.get('/api/clients', authenticateToken, getClients);
 app.get('/api/clients/:id', authenticateToken, getClientById);
 app.post('/api/clients', authenticateToken, createClient);
 app.put('/api/clients/:id', authenticateToken, updateClient);
 app.delete('/api/clients/:id', authenticateToken, deleteClient);
+app.post('/api/clients/:id/extract-voice', aiRateLimiter, authenticateToken, extractBrandVoiceDna);
+app.get('/api/clients/:id/previous-themes', authenticateToken, getClientPreviousThemes);
 
-/* ── PROJETOS & APROVAÇÃO DE PAUTA ── */
+/* ── PORTAL DE BRIEFING INTELIGENTE (ONBOARDING & CHECK-IN MENSAL) ── */
+app.get('/api/briefings', authenticateToken, listBriefings);
+app.post('/api/briefings', authenticateToken, createBriefingLink);
+app.post('/api/briefings/:id/convert', authenticateToken, markBriefingConverted);
+app.delete('/api/briefings/:id', authenticateToken, deleteBriefing);
+
+app.get('/api/public/briefing/:token', getPublicBriefing);
+app.post('/api/public/briefing/:token/transcribe', publicBriefingAudioRateLimiter, transcribePublicBriefingAudio);
+app.post('/api/public/briefing/:token/submit', publicFeedbackRateLimiter, submitPublicBriefing);
+
+/* ── PROJETOS, APROVAÇÃO DE PAUTA, PROPOSTA COMERCIAL & HANDOFF DE PRODUÇÃO ── */
 app.post('/api/projects', authenticateToken, checkPermission('create', 'projects'), checkPlanLimits('create_project'), createProject);
 app.get('/api/projects', authenticateToken, checkPermission('list', 'projects'), getProjects);
 app.get('/api/projects/dashboard', authenticateToken, getDashboardStats);
@@ -202,10 +259,20 @@ app.put('/api/projects/:id', authenticateToken, checkPermission('edit', 'project
 app.delete('/api/projects/:id', authenticateToken, checkPermission('delete', 'projects'), deleteProject);
 app.post('/api/projects/:id/share', authenticateToken, checkPermission('edit', 'projects'), toggleProjectShare);
 app.get('/api/projects/:id/approvals', authenticateToken, checkPermission('read', 'projects'), getProjectApprovals);
+app.post('/api/projects/:id/proposal', authenticateToken, checkPermission('edit', 'projects'), configureProjectProposal);
+app.post('/api/projects/:id/proposal/convert-client', authenticateToken, checkPermission('edit', 'projects'), convertProposalToClient);
+app.post('/api/projects/:id/production', authenticateToken, checkPermission('edit', 'projects'), configureProjectProduction);
 
-/* ── PORTAL PÚBLICO DE APROVAÇÃO (SEM LOGIN) ── */
+/* ── PORTAIS PÚBLICOS (SEM LOGIN): APROVAÇÃO, PROPOSTA & MODO PRODUÇÃO ── */
 app.get('/api/public/review/:shareToken', getPublicReview);
 app.post('/api/public/review/:shareToken/feedback', publicFeedbackRateLimiter, submitPublicSessionFeedback);
+
+app.get('/api/public/proposal/:token', getPublicProposal);
+app.post('/api/public/proposal/:token/ping', publicFeedbackRateLimiter, pingPublicProposalView);
+app.post('/api/public/proposal/:token/accept', publicFeedbackRateLimiter, acceptPublicProposal);
+
+app.get('/api/public/production/:token', getPublicProduction);
+app.post('/api/public/production/:token/session-status', publicFeedbackRateLimiter, updatePublicProductionStatus);
 
 /* ── ADMIN: CARGOS, PERMISSÕES, PLANOS, USUÁRIOS E ANALYTICS (RBAC) ── */
 app.get('/api/admin/roles', authenticateToken, checkPermission('list', 'roles'), getRoles);
