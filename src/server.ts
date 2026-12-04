@@ -1,7 +1,10 @@
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
+import helmet from 'helmet';
+import rateLimit from 'express-rate-limit';
 import dotenv from 'dotenv';
-import { prisma } from './lib/prisma.js';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { register, login, verifyToken, updateProfile, getUserAnalytics, resetPassword, forgotPassword } from './controllers/auth.controller.js';
 import { authenticateToken, optionalAuthenticateToken } from './middleware/auth.middleware.js';
 import { checkPermission, checkPlanLimits } from './middleware/rbac.middleware.js';
@@ -22,6 +25,7 @@ import {
     createPermission,
     updatePermission,
     deletePermission,
+    getAdminPlans,
     getAdminUsers,
     getAdminUserById,
     updateUserRoleAndPlan,
@@ -52,17 +56,28 @@ validateEnvironment();
 const app = express();
 const PORT = process.env.PORT || 3001;
 
-const allowedOrigins = [
+app.set('trust proxy', 1);
+
+// Headers de segurança HTTP
+app.use(helmet());
+
+// Suporte a múltiplas origens separadas por vírgula em FRONTEND_URL
+const envOrigins = (process.env.FRONTEND_URL || '')
+    .split(',')
+    .map((origin) => origin.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+
+const allowedOrigins = Array.from(new Set([
     'http://localhost:5173',
     'http://localhost:3000',
-    process.env.FRONTEND_URL,
-].filter(Boolean) as string[];
+    ...envOrigins,
+]));
 
 app.use(cors({
     origin: (origin, callback) => {
         if (!origin) return callback(null, true);
-
-        if (allowedOrigins.includes(origin)) {
+        const normalizedOrigin = origin.trim().replace(/\/+$/, '');
+        if (allowedOrigins.includes(normalizedOrigin)) {
             callback(null, true);
         } else {
             callback(new Error('Not allowed by CORS'));
@@ -70,23 +85,69 @@ app.use(cors({
     },
     credentials: true
 }));
-app.use(express.json());
+
+app.use(express.json({ limit: '5mb' }));
+
+// Rate Limiters para rotas sensíveis
+const authRateLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000, // 15 minutos
+    max: 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+        error: 'Muitas tentativas',
+        message: 'Muitas requisições de autenticação em pouco tempo. Aguarde alguns minutos e tente novamente.'
+    }
+});
+
+const forgotPasswordRateLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 5,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+        error: 'Muitas tentativas',
+        message: 'Muitas solicitações de redefinição de senha. Aguarde alguns minutos antes de tentar novamente.'
+    }
+});
+
+const paymentRateLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 15,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+        error: 'Muitas tentativas',
+        message: 'Muitas tentativas de checkout em pouco tempo. Aguarde alguns minutos e tente novamente.'
+    }
+});
+
+const aiRateLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+        error: 'Limite de taxa excedido',
+        message: 'Muitas gerações de IA em sequência. Aguarde alguns instantes e tente novamente.'
+    }
+});
 
 app.get('/health', (req, res) => {
     res.json({ status: 'OK', message: 'Servidor rodando' });
 });
 
 /* ── AUTENTICAÇÃO ── */
-app.post('/api/auth/register', register);
-app.post('/api/auth/login', login);
-app.post('/api/auth/forgot-password', forgotPassword);
-app.post('/api/auth/reset-password', resetPassword);
+app.post('/api/auth/register', authRateLimiter, register);
+app.post('/api/auth/login', authRateLimiter, login);
+app.post('/api/auth/forgot-password', forgotPasswordRateLimiter, forgotPassword);
+app.post('/api/auth/reset-password', authRateLimiter, resetPassword);
 app.get('/api/auth/verify', authenticateToken, verifyToken);
 app.put('/api/auth/profile', authenticateToken, updateProfile);
 
 /* ── PAGAMENTOS E ASSINATURAS (ASAAS) ── */
 app.post('/api/payments/customer', authenticateToken, createAsaasCustomer);
-app.post('/api/payments/subscribe', optionalAuthenticateToken, subscribePlan);
+app.post('/api/payments/subscribe', paymentRateLimiter, optionalAuthenticateToken, subscribePlan);
 app.get('/api/payments/subscription', authenticateToken, getSubscriptionStatus);
 app.get('/api/payments/:id/status', authenticateToken, getPaymentStatus);
 app.post('/api/payments/cancel-subscription', authenticateToken, cancelUserSubscription);
@@ -96,8 +157,7 @@ app.post('/api/webhooks/asaas', handleWebhook);
 app.post('/api/payments/webhook', handleWebhook);
 
 /* ── IA E GERAÇÃO DE CONTEÚDO ── */
-
-app.post('/api/ai/generate', authenticateToken, checkPermission('create', 'ai'), checkPlanLimits('generate_ai'), generateEditorialDocument);
+app.post('/api/ai/generate', aiRateLimiter, authenticateToken, checkPermission('create', 'ai'), checkPlanLimits('generate_ai'), generateEditorialDocument);
 
 /* ── PROJETOS ── */
 app.post('/api/projects', authenticateToken, checkPermission('create', 'projects'), checkPlanLimits('create_project'), createProject);
@@ -107,7 +167,7 @@ app.get('/api/projects/:id', authenticateToken, checkPermission('read', 'project
 app.put('/api/projects/:id', authenticateToken, checkPermission('edit', 'projects'), updateProject);
 app.delete('/api/projects/:id', authenticateToken, checkPermission('delete', 'projects'), deleteProject);
 
-/* ── ADMIN: CARGOS, PERMISSÕES, USUÁRIOS E ANALYTICS (RBAC) ── */
+/* ── ADMIN: CARGOS, PERMISSÕES, PLANOS, USUÁRIOS E ANALYTICS (RBAC) ── */
 app.get('/api/admin/roles', authenticateToken, checkPermission('list', 'roles'), getRoles);
 app.post('/api/admin/roles', authenticateToken, checkPermission('create', 'roles'), createRole);
 app.put('/api/admin/roles/:id', authenticateToken, checkPermission('edit', 'roles'), updateRole);
@@ -118,12 +178,14 @@ app.post('/api/admin/permissions', authenticateToken, checkPermission('create', 
 app.put('/api/admin/permissions/:id', authenticateToken, checkPermission('edit', 'permission'), updatePermission);
 app.delete('/api/admin/permissions/:id', authenticateToken, checkPermission('delete', 'permission'), deletePermission);
 
+app.get('/api/admin/plans', authenticateToken, checkPermission('list', 'users'), getAdminPlans);
+
 app.get('/api/admin/users', authenticateToken, checkPermission('list', 'users'), getAdminUsers);
 app.get('/api/admin/users/:id', authenticateToken, checkPermission('read', 'users'), getAdminUserById);
 app.put('/api/admin/users/:id', authenticateToken, checkPermission('edit', 'users'), updateUserRoleAndPlan);
 app.put('/api/admin/users/:id/role-plan', authenticateToken, checkPermission('edit', 'users'), updateUserRoleAndPlan);
 
-app.get('/api/admin/analytics', authenticateToken, checkPermission('read', 'analytics'), getAnalytics);
+app.get('/api/admin/analytics', authenticateToken, checkPermission('list', 'analytics'), getAnalytics);
 app.get('/api/user/analytics', authenticateToken, getUserAnalytics);
 
 app.get('/api/protected', authenticateToken, (req: any, res) => {
@@ -135,12 +197,22 @@ app.get('/api/protected', authenticateToken, (req: any, res) => {
 
 app.use((err: any, req: Request, res: Response, next: NextFunction) => {
     console.error(err);
-    res.status(500).json({
+    const isProduction = process.env.NODE_ENV === 'production';
+    res.status(err?.status || 500).json({
         error: 'Erro interno do servidor',
-        message: err.message
+        message: isProduction ? 'Erro interno do servidor' : (err?.message || 'Erro interno do servidor')
     });
 });
 
-app.listen(PORT, () => {
-    console.log(`[SERVIDO] Servidor rodando na porta ${PORT}`);
-});
+export { app };
+export default app;
+
+const isDirectExecution =
+    Boolean(process.argv[1]) &&
+    path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isDirectExecution && process.env.NODE_ENV !== 'test') {
+    app.listen(PORT, () => {
+        console.log(`[SERVIDOR] Servidor rodando na porta ${PORT}`);
+    });
+}

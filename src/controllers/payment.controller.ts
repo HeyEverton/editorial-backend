@@ -4,8 +4,81 @@ import { Request, Response } from 'express';
 import { prisma } from '../lib/prisma.js';
 import { generateUlid } from '../lib/ulid.js';
 import { asaasService } from '../services/asaas.service.js';
-import { validateCPF, validateEmail, sanitizeString } from '../lib/validators.js';
+import { validateCPF, validateEmail, cleanPlainText } from '../lib/validators.js';
 import { JWT_SECRET } from '../middleware/auth.middleware.js';
+import { AsaasPaymentResponse } from '../types/asaas.types.js';
+import {
+    parsePlanMetadataFromDescription,
+    ParsedPlanMetadata,
+} from '../lib/planLimits.js';
+
+export { parsePlanMetadataFromDescription, type ParsedPlanMetadata };
+
+function isPaidStatus(status?: string | null): boolean {
+    return status === 'RECEIVED' || status === 'CONFIRMED' || status === 'RECEIVED_IN_CASH';
+}
+
+async function activateUserSubscriptionFromPayment(params: {
+    userId: string;
+    description?: string | null;
+    paymentDate?: Date;
+    asaasSubscriptionId?: string | null;
+    explicitPlanId?: string;
+    explicitCycle?: 'mensal' | 'anual';
+}) {
+    const user = await prisma.user.findUnique({ where: { id: params.userId } });
+    if (!user) return;
+
+    const parsed = parsePlanMetadataFromDescription(params.description);
+    const targetPlanId = params.explicitPlanId || parsed.planId;
+    const resolvedCycle: 'mensal' | 'anual' =
+        params.explicitCycle ||
+        parsed.billingCycle ||
+        (user.billingCycle === 'anual' ? 'anual' : 'mensal');
+
+    const paymentDate = params.paymentDate || new Date();
+    const nextDueDate = new Date(paymentDate);
+    nextDueDate.setDate(nextDueDate.getDate() + (resolvedCycle === 'anual' ? 365 : 30));
+
+    // Se havia assinatura anterior ativa diferente da nova, cancela a antiga no Asaas para evitar cobrança dupla
+    if (
+        user.asaasSubscriptionId &&
+        user.subscriptionStatus === 'ACTIVE' &&
+        params.asaasSubscriptionId !== undefined &&
+        user.asaasSubscriptionId !== params.asaasSubscriptionId
+    ) {
+        try {
+            await asaasService.cancelSubscription(user.asaasSubscriptionId);
+        } catch (err: any) {
+            console.warn(
+                '[PaymentController] Aviso ao cancelar assinatura anterior durante upgrade/troca:',
+                err?.message
+            );
+        }
+    }
+
+    const updateData: any = {
+        subscriptionStatus: 'ACTIVE',
+        subscriptionDueDate: nextDueDate,
+        billingCycle: resolvedCycle,
+    };
+
+    if (targetPlanId) {
+        const planExists = await prisma.plan.findUnique({ where: { id: targetPlanId } });
+        if (planExists) {
+            updateData.planId = planExists.id;
+        }
+    }
+
+    if (params.asaasSubscriptionId !== undefined) {
+        updateData.asaasSubscriptionId = params.asaasSubscriptionId;
+    }
+
+    await prisma.user.update({
+        where: { id: user.id },
+        data: updateData,
+    });
+}
 
 /**
  * Cria/Obtém um cliente no Asaas.
@@ -15,10 +88,10 @@ export const createAsaasCustomer = async (req: Request, res: Response) => {
         const userId = (req as any).user?.id;
         const { name, email, cpf, phone } = req.body;
 
-        const cleanEmail = sanitizeString(email);
-        const cleanName = sanitizeString(name);
-        const cleanCpf = cpf ? cpf.replace(/\D/g, '') : undefined;
-        const cleanPhone = phone ? phone.replace(/\D/g, '') : undefined;
+        const cleanEmail = email ? String(email).trim().toLowerCase() : '';
+        const cleanName = cleanPlainText(name);
+        const cleanCpf = cpf ? String(cpf).replace(/\D/g, '') : undefined;
+        const cleanPhone = phone ? String(phone).replace(/\D/g, '') : undefined;
 
         if (cleanCpf && !validateCPF(cleanCpf)) {
             return res.status(400).json({ error: 'CPF informado é inválido' });
@@ -67,7 +140,9 @@ export const createAsaasCustomer = async (req: Request, res: Response) => {
  */
 export const subscribePlan = async (req: Request, res: Response) => {
     try {
-        let userId = (req as any).user?.id;
+        const isAnonymous = !(req as any).user?.id;
+        let userId: string | undefined = (req as any).user?.id;
+
         const {
             planId,
             billingCycle = 'mensal',
@@ -77,17 +152,23 @@ export const subscribePlan = async (req: Request, res: Response) => {
             cpf,
             phone,
             creditCard,
-            creditCardHolderInfo
+            creditCardHolderInfo,
+            installments: rawInstallments,
         } = req.body;
 
         if (!planId || !billingType) {
             return res.status(400).json({ error: 'Parâmetros obrigatórios incompletos (planId, billingType)' });
         }
 
-        const userEmail = sanitizeString(email);
-        const userName = sanitizeString(name) || userEmail.split('@')[0];
-        const userCpf = cpf ? cpf.replace(/\D/g, '') : null;
-        const userPhone = phone ? phone.replace(/\D/g, '') : null;
+        const parsedInstallments = Number(rawInstallments ?? 1);
+        const installments = Number.isFinite(parsedInstallments)
+            ? Math.min(12, Math.max(1, Math.floor(parsedInstallments)))
+            : 1;
+
+        const userEmail = email ? String(email).trim().toLowerCase() : '';
+        const userName = cleanPlainText(name) || (userEmail ? userEmail.split('@')[0] : '');
+        const userCpf = cpf ? String(cpf).replace(/\D/g, '') : null;
+        const userPhone = phone ? String(phone).replace(/\D/g, '') : null;
 
         let user = null;
         if (userId) {
@@ -113,30 +194,6 @@ export const subscribePlan = async (req: Request, res: Response) => {
             }
         }
 
-        if (!user) {
-            if (!userEmail) {
-                return res.status(400).json({ error: 'E-mail é obrigatório para registrar a assinatura' });
-            }
-            if (!validateEmail(userEmail)) {
-                return res.status(400).json({ error: 'E-mail informado é inválido' });
-            }
-
-            const dummyHash = await bcrypt.hash(generateUlid(), 10);
-            user = await prisma.user.create({
-                data: {
-                    id: generateUlid(),
-                    name: userName,
-                    email: userEmail,
-                    passwordHash: dummyHash,
-                    cpf: userCpf,
-                    phone: userPhone
-                },
-                include: { plan: true }
-            });
-        }
-
-        userId = user.id;
-
         let plan = await prisma.plan.findUnique({
             where: { id: planId }
         });
@@ -151,10 +208,18 @@ export const subscribePlan = async (req: Request, res: Response) => {
             return res.status(404).json({ error: 'Plano não encontrado' });
         }
 
-        const finalCpf = userCpf || user.cpf;
-        const finalEmail = userEmail || user.email;
-        const finalName = userName || user.name || finalEmail.split('@')[0];
-        const finalPhone = userPhone || user.phone;
+        const finalCpf = userCpf || user?.cpf || null;
+        const finalEmail = userEmail || user?.email || '';
+        const finalName = userName || user?.name || (finalEmail ? finalEmail.split('@')[0] : '');
+        const finalPhone = userPhone || user?.phone || null;
+
+        if (!finalEmail) {
+            return res.status(400).json({ error: 'E-mail é obrigatório para registrar a assinatura' });
+        }
+
+        if (!validateEmail(finalEmail)) {
+            return res.status(400).json({ error: 'E-mail informado é inválido' });
+        }
 
         // Validação de entrada no backend
         if (billingType === 'PIX' || billingType === 'BOLETO') {
@@ -166,9 +231,92 @@ export const subscribePlan = async (req: Request, res: Response) => {
             }
         }
 
-        if (!validateEmail(finalEmail)) {
-            return res.status(400).json({ error: 'E-mail informado é inválido' });
+        // Validação estrita para Cartão de Crédito (sem valores falsos hardcoded)
+        let finalHolderInfo: any = undefined;
+        if (billingType === 'CREDIT_CARD') {
+            if (
+                !creditCard ||
+                !cleanPlainText(creditCard.holderName) ||
+                !String(creditCard.number || '').replace(/\D/g, '') ||
+                !cleanPlainText(creditCard.expiryMonth) ||
+                !cleanPlainText(creditCard.expiryYear) ||
+                !cleanPlainText(creditCard.ccv)
+            ) {
+                return res.status(400).json({
+                    error: 'Dados do cartão incompletos',
+                    message: 'Informe todos os dados obrigatórios do cartão de crédito (nome, número, validade e CVV).'
+                });
+            }
+
+            const holderPostalCode = creditCardHolderInfo?.postalCode
+                ? String(creditCardHolderInfo.postalCode).replace(/\D/g, '')
+                : '';
+            const holderAddressNumber = cleanPlainText(creditCardHolderInfo?.addressNumber);
+            const holderCpfCnpj = creditCardHolderInfo?.cpfCnpj
+                ? String(creditCardHolderInfo.cpfCnpj).replace(/\D/g, '')
+                : (finalCpf || '');
+            const holderPhone = creditCardHolderInfo?.phone
+                ? String(creditCardHolderInfo.phone).replace(/\D/g, '')
+                : (finalPhone || '');
+
+            if (!holderPostalCode || holderPostalCode.length < 8 || !holderAddressNumber) {
+                return res.status(400).json({
+                    error: 'Endereço do titular obrigatório',
+                    message: 'CEP (postalCode) e número do endereço (addressNumber) do titular do cartão são obrigatórios.'
+                });
+            }
+
+            if (!holderCpfCnpj || !validateCPF(holderCpfCnpj)) {
+                return res.status(400).json({
+                    error: 'CPF do titular inválido',
+                    message: 'Informe um CPF válido do titular do cartão.'
+                });
+            }
+
+            if (!holderPhone || holderPhone.length < 10) {
+                return res.status(400).json({
+                    error: 'Telefone do titular obrigatório',
+                    message: 'Informe um telefone válido com DDD para o titular do cartão.'
+                });
+            }
+
+            finalHolderInfo = {
+                ...creditCardHolderInfo,
+                name: cleanPlainText(creditCardHolderInfo?.name) || finalName,
+                email: (creditCardHolderInfo?.email ? String(creditCardHolderInfo.email).trim().toLowerCase() : '') || finalEmail,
+                cpfCnpj: holderCpfCnpj,
+                postalCode: holderPostalCode,
+                addressNumber: holderAddressNumber,
+                phone: holderPhone,
+            };
         }
+
+        // Criar usuário anônimo somente após validações básicas passarem
+        if (!user) {
+            const defaultRole = await prisma.role.findUnique({ where: { name: 'User' } });
+            const dummyHash = await bcrypt.hash(generateUlid(), 10);
+            user = await prisma.user.create({
+                data: {
+                    id: generateUlid(),
+                    name: finalName,
+                    email: finalEmail,
+                    passwordHash: dummyHash,
+                    cpf: finalCpf,
+                    phone: finalPhone,
+                    roleId: defaultRole?.id,
+                    planId: null,
+                    subscriptionStatus: 'PENDING',
+                },
+                include: { plan: true }
+            });
+        }
+
+        userId = user.id;
+
+        const issueAnonymousToken = () =>
+            isAnonymous
+                ? jwt.sign({ id: user!.id, email: user!.email }, JWT_SECRET, { expiresIn: '7d' })
+                : undefined;
 
         // 1. Criar/Obter Cliente no Asaas
         const customer = await asaasService.getOrCreateCustomer({
@@ -178,7 +326,7 @@ export const subscribePlan = async (req: Request, res: Response) => {
             phone: finalPhone || undefined
         });
 
-        // Atualizar dados do usuário no banco MySQL
+        // Atualizar dados cadastrais do usuário no banco MySQL (sem alterar planId / subscriptionStatus ainda)
         await prisma.user.update({
             where: { id: userId },
             data: {
@@ -191,7 +339,8 @@ export const subscribePlan = async (req: Request, res: Response) => {
         });
 
         // 2. Definir valor e ciclo
-        const isAnual = billingCycle.toLowerCase() === 'anual';
+        const isAnual = String(billingCycle).toLowerCase() === 'anual';
+        const cycleTag: 'mensal' | 'anual' = isAnual ? 'anual' : 'mensal';
         const value = isAnual ? plan.priceAnual : plan.priceMensal;
         const cycle = isAnual ? 'YEARLY' : 'MONTHLY';
 
@@ -210,36 +359,60 @@ export const subscribePlan = async (req: Request, res: Response) => {
             return res.json({
                 message: 'Plano gratuito ativado com sucesso',
                 plan,
-                subscriptionStatus: 'ACTIVE'
+                subscriptionStatus: 'ACTIVE',
+                isPaid: true,
+                token: issueAnonymousToken(),
             });
         }
 
-        // 3. Criar Assinatura no Asaas
-        const description = `Assinatura Plano ${plan.name} (${isAnual ? 'Anual' : 'Mensal'}) - Runa`;
-        
-        const finalHolderInfo = billingType === 'CREDIT_CARD' ? {
-            name: userName,
-            email: userEmail,
-            cpfCnpj: userCpf || '',
-            postalCode: '01001-000',
-            addressNumber: '100',
-            phone: userPhone || '11999999999',
-            ...creditCardHolderInfo
-        } : undefined;
+        // P0-2: Evitar conflito Pix→Cartão e cobrança dupla cancelando assinatura pendente anterior
+        if (user.asaasSubscriptionId && user.subscriptionStatus === 'PENDING') {
+            try {
+                await asaasService.cancelSubscription(user.asaasSubscriptionId);
+            } catch (cancelErr: any) {
+                console.warn(
+                    '[PaymentController] Não foi possível cancelar assinatura pendente anterior:',
+                    cancelErr?.message
+                );
+            }
+        }
 
-        const subscription = await asaasService.createSubscription({
-            customerId: customer.id,
-            billingType,
-            value,
-            cycle,
-            description,
-            creditCard,
-            creditCardHolderInfo: finalHolderInfo
-        });
+        // 3. Criar cobrança/assinatura no Asaas codificando plano e ciclo na descrição
+        const description = `Assinatura Plano ${plan.name} (${isAnual ? 'Anual' : 'Mensal'}) - Runa [plan:${plan.id}|cycle:${cycleTag}]`;
 
-        // 4. Buscar cobrança gerada para a assinatura inicial
-        const payments = await asaasService.getSubscriptionPayments(subscription.id);
-        const initialPayment = payments.length > 0 ? payments[0] : null;
+        let subscriptionId: string | null = null;
+        let initialPayment: AsaasPaymentResponse | null = null;
+
+        if (billingType === 'CREDIT_CARD' && isAnual && installments > 1) {
+            // P0-7: Parcelamento real no Asaas via cobrança parcelada
+            const installmentValue = Number((value / installments).toFixed(2));
+            initialPayment = await asaasService.createOneTimePayment({
+                customerId: customer.id,
+                billingType: 'CREDIT_CARD',
+                value,
+                installmentCount: installments,
+                installmentValue,
+                description,
+                creditCard,
+                creditCardHolderInfo: finalHolderInfo,
+            });
+            subscriptionId = initialPayment.subscription || null;
+        } else {
+            const subscription = await asaasService.createSubscription({
+                customerId: customer.id,
+                billingType,
+                value,
+                cycle,
+                description,
+                creditCard,
+                creditCardHolderInfo: finalHolderInfo
+            });
+            subscriptionId = subscription.id;
+
+            // 4. Buscar cobrança gerada para a assinatura inicial
+            const payments = await asaasService.getSubscriptionPayments(subscription.id);
+            initialPayment = payments.length > 0 ? payments[0] : null;
+        }
 
         let pixQrCode = null;
         if (billingType === 'PIX' && initialPayment) {
@@ -250,63 +423,81 @@ export const subscribePlan = async (req: Request, res: Response) => {
             }
         }
 
-        // 5. Atualizar usuário e registrar transação localmente
-        await prisma.user.update({
-            where: { id: userId },
-            data: {
-                planId: plan.id,
-                billingCycle: isAnual ? 'anual' : 'mensal',
-                asaasSubscriptionId: subscription.id,
-                subscriptionStatus: 'PENDING'
-            }
-        });
+        const currentPaymentStatus = initialPayment?.status || 'PENDING';
+        const isImmediatePaid = billingType === 'CREDIT_CARD' && isPaidStatus(currentPaymentStatus);
 
+        // 5. Registrar transação localmente
         if (initialPayment) {
             await prisma.paymentTransaction.upsert({
                 where: { asaasPaymentId: initialPayment.id },
                 update: {
-                    status: initialPayment.status,
+                    status: isImmediatePaid ? 'RECEIVED' : currentPaymentStatus,
                     pixQrCodeUrl: pixQrCode?.encodedImage || null,
                     pixCopyPaste: pixQrCode?.payload || null,
+                    description,
                 },
                 create: {
                     id: generateUlid(),
                     userId,
                     asaasPaymentId: initialPayment.id,
-                    asaasSubscriptionId: subscription.id,
-                    value: initialPayment.value,
+                    asaasSubscriptionId: subscriptionId,
+                    value: initialPayment.value ?? value,
                     netValue: initialPayment.netValue || null,
-                    billingType: initialPayment.billingType,
-                    status: initialPayment.status,
+                    billingType: initialPayment.billingType || billingType,
+                    status: isImmediatePaid ? 'RECEIVED' : currentPaymentStatus,
                     pixQrCodeUrl: pixQrCode?.encodedImage || null,
                     pixCopyPaste: pixQrCode?.payload || null,
                     bankSlipUrl: initialPayment.bankSlipUrl || null,
                     invoiceUrl: initialPayment.invoiceUrl || null,
                     description,
-                    dueDate: initialPayment.dueDate ? new Date(initialPayment.dueDate) : null
+                    dueDate: initialPayment.dueDate ? new Date(initialPayment.dueDate) : null,
+                    paymentDate: isImmediatePaid
+                        ? (initialPayment.paymentDate ? new Date(initialPayment.paymentDate) : new Date())
+                        : null,
                 }
             });
         }
-        let userToken: string | undefined = undefined;
-        if (!userId) {
-            userToken = jwt.sign(
-                { id: user.id, email: user.email },
-                JWT_SECRET,
-                { expiresIn: '7d' }
-            );
+
+        // 6. Atualizar status do usuário com segurança (P0-4: nunca ativar plano antes da confirmação real)
+        if (isImmediatePaid) {
+            await activateUserSubscriptionFromPayment({
+                userId,
+                description,
+                paymentDate: initialPayment?.paymentDate ? new Date(initialPayment.paymentDate) : new Date(),
+                asaasSubscriptionId: subscriptionId,
+                explicitPlanId: plan.id,
+                explicitCycle: cycleTag,
+            });
+        } else if (user.subscriptionStatus !== 'ACTIVE') {
+            // Se ainda não possui plano ativo, marca como PENDING e registra a nova assinatura sem atribuir planId pago
+            await prisma.user.update({
+                where: { id: userId },
+                data: {
+                    asaasSubscriptionId: subscriptionId,
+                    subscriptionStatus: 'PENDING'
+                }
+            });
         }
+        // Se user.subscriptionStatus === 'ACTIVE' e a nova cobrança ainda está PENDING,
+        // mantém o plano atual ativo intacto até confirmação real via webhook/polling.
+
+        const userToken = issueAnonymousToken();
 
         return res.json({
-            message: 'Assinatura e cobrança geradas com sucesso',
-            subscriptionId: subscription.id,
-            paymentId: initialPayment?.id,
+            message: isImmediatePaid
+                ? 'Pagamento aprovado e plano ativado com sucesso'
+                : 'Assinatura e cobrança geradas com sucesso',
+            subscriptionId,
+            paymentId: initialPayment?.id || null,
             billingType,
-            status: initialPayment?.status || 'PENDING',
+            status: currentPaymentStatus,
+            isPaid: isImmediatePaid,
+            installments: billingType === 'CREDIT_CARD' && isAnual ? installments : 1,
             token: userToken,
             user: {
                 id: user.id,
-                email: user.email,
-                name: user.name
+                email: finalEmail,
+                name: finalName
             },
             pixQrCode: pixQrCode ? {
                 encodedImage: pixQrCode.encodedImage,
@@ -344,14 +535,18 @@ export const getPaymentStatus = async (req: Request, res: Response) => {
         }
 
         // 1. Buscar transação local no MySQL
-        let transaction = await prisma.paymentTransaction.findUnique({
+        const transaction = await prisma.paymentTransaction.findUnique({
             where: { asaasPaymentId: paymentId }
         });
 
         // Validação estrita de IDOR: a transação DEVE pertencer ao usuário autenticado ou a um administrador
         if (transaction) {
             const isOwner = transaction.userId === userId;
-            const isAdmin = reqUser?.role === 'Admin System' || reqUser?.role?.name === 'Admin System';
+            const isAdmin =
+                reqUser?.role === 'Admin System' ||
+                reqUser?.role?.name === 'Admin System' ||
+                reqUser?.role === 'Administrator' ||
+                reqUser?.role?.name === 'Administrator';
             if (!isOwner && !isAdmin) {
                 return res.status(403).json({
                     error: 'Acesso negado',
@@ -369,8 +564,8 @@ export const getPaymentStatus = async (req: Request, res: Response) => {
                 paymentDetails = await asaasService.getPaymentDetails(paymentId);
                 currentStatus = paymentDetails.status;
 
-                // Se o status mudou para pago (RECEIVED ou CONFIRMED)
-                if (currentStatus === 'RECEIVED' || currentStatus === 'CONFIRMED') {
+                // Se o status mudou para pago (RECEIVED, CONFIRMED ou RECEIVED_IN_CASH)
+                if (isPaidStatus(currentStatus)) {
                     const paymentDate = paymentDetails.paymentDate ? new Date(paymentDetails.paymentDate) : new Date();
 
                     if (transaction) {
@@ -384,20 +579,17 @@ export const getPaymentStatus = async (req: Request, res: Response) => {
                         });
                     }
 
-                    // Atualizar usuário se for do mesmo usuário
                     const targetUserId = transaction?.userId || userId;
                     if (targetUserId) {
-                        const user = await prisma.user.findUnique({ where: { id: targetUserId } });
-                        const isAnual = user?.billingCycle === 'anual';
-                        const nextDueDate = new Date(paymentDate);
-                        nextDueDate.setDate(nextDueDate.getDate() + (isAnual ? 365 : 30));
+                        const effectiveDescription = transaction?.description || paymentDetails?.description;
+                        const effectiveSubId =
+                            transaction?.asaasSubscriptionId ?? paymentDetails?.subscription ?? undefined;
 
-                        await prisma.user.update({
-                            where: { id: targetUserId },
-                            data: {
-                                subscriptionStatus: 'ACTIVE',
-                                subscriptionDueDate: nextDueDate
-                            }
+                        await activateUserSubscriptionFromPayment({
+                            userId: targetUserId,
+                            description: effectiveDescription,
+                            paymentDate,
+                            asaasSubscriptionId: effectiveSubId,
                         });
                     }
                 }
@@ -406,7 +598,7 @@ export const getPaymentStatus = async (req: Request, res: Response) => {
             }
         }
 
-        const isPaid = currentStatus === 'RECEIVED' || currentStatus === 'CONFIRMED' || currentStatus === 'RECEIVED_IN_CASH';
+        const isPaid = isPaidStatus(currentStatus);
 
         return res.json({
             id: paymentId,
@@ -509,7 +701,7 @@ export const handleWebhook = async (req: Request, res: Response) => {
         }
 
         // 2. Buscar transação e usuário vinculados
-        let transaction = await prisma.paymentTransaction.findUnique({
+        const transaction = await prisma.paymentTransaction.findUnique({
             where: { asaasPaymentId: payment.id }
         });
 
@@ -520,7 +712,7 @@ export const handleWebhook = async (req: Request, res: Response) => {
             user = await prisma.user.findUnique({ where: { asaasCustomerId: payment.customer } });
         }
 
-        // 3. Idempotência: Se o evento é de confirmação e a transação já foi processada como RECEIVED/CONFIRMED, ignore o reprocessamento.
+        // 3. Idempotência: Se o evento é de confirmação e a transação já foi processada como RECEIVED, ignore o reprocessamento.
         if ((event === 'PAYMENT_RECEIVED' || event === 'PAYMENT_CONFIRMED') && transaction?.status === 'RECEIVED') {
             console.log(`[Webhook Asaas] Pagamento ${payment.id} já processado anteriormente (Idempotente).`);
             return res.status(200).json({ received: true, idempotent: true });
@@ -529,17 +721,16 @@ export const handleWebhook = async (req: Request, res: Response) => {
         // 4. Processamento dos Eventos
         if (event === 'PAYMENT_RECEIVED' || event === 'PAYMENT_CONFIRMED') {
             const paymentDate = payment.paymentDate ? new Date(payment.paymentDate) : new Date();
-            const isAnual = user?.billingCycle === 'anual';
-            const nextDueDate = new Date(paymentDate);
-            nextDueDate.setDate(nextDueDate.getDate() + (isAnual ? 365 : 30));
+            const effectiveDescription = transaction?.description || payment.description;
+            const effectiveSubId =
+                transaction?.asaasSubscriptionId ?? payment.subscription ?? undefined;
 
             if (user) {
-                await prisma.user.update({
-                    where: { id: user.id },
-                    data: {
-                        subscriptionStatus: 'ACTIVE',
-                        subscriptionDueDate: nextDueDate
-                    }
+                await activateUserSubscriptionFromPayment({
+                    userId: user.id,
+                    description: effectiveDescription,
+                    paymentDate,
+                    asaasSubscriptionId: effectiveSubId,
                 });
             }
 
@@ -570,10 +761,17 @@ export const handleWebhook = async (req: Request, res: Response) => {
             }
         } else if (event === 'PAYMENT_OVERDUE') {
             if (user) {
-                await prisma.user.update({
-                    where: { id: user.id },
-                    data: { subscriptionStatus: 'OVERDUE' }
-                });
+                const matchesCurrentSub =
+                    !user.asaasSubscriptionId ||
+                    !payment.subscription ||
+                    user.asaasSubscriptionId === payment.subscription ||
+                    transaction?.asaasSubscriptionId === user.asaasSubscriptionId;
+                if (matchesCurrentSub) {
+                    await prisma.user.update({
+                        where: { id: user.id },
+                        data: { subscriptionStatus: 'OVERDUE' }
+                    });
+                }
             }
 
             if (transaction) {
@@ -582,12 +780,40 @@ export const handleWebhook = async (req: Request, res: Response) => {
                     data: { status: 'OVERDUE' }
                 });
             }
-        } else if (event === 'PAYMENT_REFUNDED') {
+        } else if (
+            event === 'PAYMENT_REFUNDED' ||
+            event === 'PAYMENT_CHARGEBACK_REQUESTED' ||
+            event === 'PAYMENT_DELETED'
+        ) {
+            const txStatus =
+                event === 'PAYMENT_REFUNDED'
+                    ? 'REFUNDED'
+                    : event === 'PAYMENT_CHARGEBACK_REQUESTED'
+                        ? 'CHARGEBACK_REQUESTED'
+                        : 'CANCELED';
+
             if (transaction) {
                 await prisma.paymentTransaction.update({
                     where: { id: transaction.id },
-                    data: { status: 'REFUNDED' }
+                    data: { status: txStatus }
                 });
+            }
+
+            if (user) {
+                const paymentSubId = payment.subscription || transaction?.asaasSubscriptionId || null;
+                const matchesCurrentSub =
+                    !user.asaasSubscriptionId ||
+                    !paymentSubId ||
+                    user.asaasSubscriptionId === paymentSubId;
+
+                if (matchesCurrentSub) {
+                    await prisma.user.update({
+                        where: { id: user.id },
+                        data: {
+                            subscriptionStatus: event === 'PAYMENT_REFUNDED' ? 'REFUNDED' : 'CANCELED'
+                        }
+                    });
+                }
             }
         }
 

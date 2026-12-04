@@ -1,6 +1,36 @@
 import { Request, Response } from 'express';
 import { prisma } from '../lib/prisma.js';
 import { generateUlid } from '../lib/ulid.js';
+import { isAdminUser } from '../lib/planLimits.js';
+
+function toDayKey(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+/* ════════════════════════════════════════════════════════════════════
+   PLANS CONTROLLER (ADMIN)
+════════════════════════════════════════════════════════════════════ */
+
+export async function getAdminPlans(req: Request, res: Response) {
+  try {
+    const plans = await prisma.plan.findMany({
+      include: {
+        _count: {
+          select: { users: true },
+        },
+      },
+      orderBy: { priceMensal: 'asc' },
+    });
+
+    res.json(plans);
+  } catch (error) {
+    console.error('[Admin getAdminPlans Error]', error);
+    res.status(500).json({ error: 'Erro interno ao buscar planos.' });
+  }
+}
 
 /* ════════════════════════════════════════════════════════════════════
    ROLES (PERFIS) CONTROLLER
@@ -269,8 +299,9 @@ export async function getAdminUsers(req: Request, res: Response) {
       cpf: u.cpf || '',
       role: u.role ? u.role.name : 'User',
       roleId: u.roleId,
-      plan: u.plan ? u.plan.name : 'Essencial',
+      plan: u.plan ? u.plan.name : 'Sem plano',
       planId: u.planId,
+      subscriptionStatus: u.subscriptionStatus || 'INACTIVE',
       tokens: u.tokens,
       generationsThisMonth: u.generationsThisMonth,
       billingCycle: u.billingCycle || 'mensal',
@@ -322,8 +353,9 @@ export async function getAdminUserById(req: Request, res: Response) {
       cpf: user.cpf || '',
       role: user.role ? user.role.name : 'User',
       roleId: user.roleId,
-      plan: user.plan ? user.plan.name : 'Essencial',
+      plan: user.plan ? user.plan.name : 'Sem plano',
       planId: user.planId,
+      subscriptionStatus: user.subscriptionStatus || 'INACTIVE',
       tokens: user.tokens,
       generationsThisMonth: user.generationsThisMonth,
       billingCycle: user.billingCycle || 'mensal',
@@ -341,7 +373,7 @@ export async function getAdminUserById(req: Request, res: Response) {
 export async function updateUserRoleAndPlan(req: Request, res: Response) {
   try {
     const id = req.params.id as string;
-    const { name, email, phone, cpf, roleId, planId, tokens, billingCycle } = req.body;
+    const { name, email, phone, cpf, roleId, planId, tokens, billingCycle, subscriptionStatus } = req.body;
 
     const user = await prisma.user.findUnique({ where: { id } });
     if (!user) {
@@ -352,11 +384,12 @@ export async function updateUserRoleAndPlan(req: Request, res: Response) {
       where: { id },
       data: {
         name: name !== undefined ? name : user.name,
-        email: email !== undefined ? email : user.email,
+        email: email !== undefined ? String(email).trim().toLowerCase() : user.email,
         phone: phone !== undefined ? phone : user.phone,
         cpf: cpf !== undefined ? cpf : user.cpf,
         roleId: roleId !== undefined ? roleId : user.roleId,
         planId: planId !== undefined ? planId : user.planId,
+        subscriptionStatus: subscriptionStatus !== undefined ? subscriptionStatus : user.subscriptionStatus,
         tokens: tokens !== undefined ? Number(tokens) : user.tokens,
         billingCycle: billingCycle !== undefined ? billingCycle : user.billingCycle,
       },
@@ -386,11 +419,10 @@ export async function getAnalytics(req: Request, res: Response) {
     else if (period === '90d') days = 90;
     else if (period === '1a') days = 365;
 
-    const startDate = new Date();
-    startDate.setDate(startDate.getDate() - days);
-
     const now = new Date();
     const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const startDate = new Date(startOfToday);
+    startDate.setDate(startDate.getDate() - (days - 1));
 
     const [
       totalUsers,
@@ -401,6 +433,9 @@ export async function getAnalytics(req: Request, res: Response) {
       plans,
       recentUsers,
       topProjectsUsers,
+      projectsInPeriod,
+      usersInPeriod,
+      paymentsInPeriod,
     ] = await Promise.all([
       prisma.user.count(),
       prisma.project.count(),
@@ -420,19 +455,42 @@ export async function getAnalytics(req: Request, res: Response) {
         include: { _count: { select: { projects: true } }, plan: true, role: true },
         orderBy: { projects: { _count: 'desc' } },
       }),
+      prisma.project.findMany({
+        where: { createdAt: { gte: startDate } },
+        select: { createdAt: true },
+      }),
+      prisma.user.findMany({
+        where: { createdAt: { gte: startDate } },
+        select: { createdAt: true },
+      }),
+      prisma.paymentTransaction.findMany({
+        where: {
+          status: 'RECEIVED',
+          OR: [
+            { paymentDate: { gte: startDate } },
+            { paymentDate: null, createdAt: { gte: startDate } },
+          ],
+        },
+        select: { value: true, paymentDate: true, createdAt: true },
+      }),
     ]);
 
-    // Total AI Generations and MRR calculation
+    // Total AI Generations and Real MRR calculation (apenas assinantes ACTIVE, excluindo admins)
     let totalGenerations = 0;
     let totalTokensLeft = 0;
     let estimatedMRR = 0;
+    let activePaidUsersCount = 0;
     let alertUsersCount = 0;
 
     usersWithPlan.forEach((u) => {
       totalGenerations += u.generationsThisMonth;
       totalTokensLeft += u.tokens;
 
-      if (u.plan) {
+      const isAdmin = isAdminUser(u);
+      const isPaidActive = u.subscriptionStatus === 'ACTIVE' && Boolean(u.plan) && !isAdmin;
+
+      if (isPaidActive && u.plan) {
+        activePaidUsersCount++;
         const price = u.billingCycle === 'anual' ? u.plan.priceAnual / 12 : u.plan.priceMensal;
         estimatedMRR += price;
 
@@ -446,27 +504,44 @@ export async function getAnalytics(req: Request, res: Response) {
       }
     });
 
-    // Generate time series data points for charts
+    // Agrupar eventos reais por dia (YYYY-MM-DD)
+    const projectsByDay = new Map<string, number>();
+    for (const p of projectsInPeriod) {
+      const key = toDayKey(new Date(p.createdAt));
+      projectsByDay.set(key, (projectsByDay.get(key) || 0) + 1);
+    }
+
+    const usersByDay = new Map<string, number>();
+    for (const u of usersInPeriod) {
+      const key = toDayKey(new Date(u.createdAt));
+      usersByDay.set(key, (usersByDay.get(key) || 0) + 1);
+    }
+
+    const revenueByDay = new Map<string, number>();
+    for (const tx of paymentsInPeriod) {
+      const txDate = tx.paymentDate ? new Date(tx.paymentDate) : new Date(tx.createdAt);
+      const key = toDayKey(txDate);
+      revenueByDay.set(key, (revenueByDay.get(key) || 0) + Number(tx.value || 0));
+    }
+
+    // Série temporal 100% real a partir do banco de dados
     const timeSeriesData: Array<{ date: string; generations: number; revenue: number; newUsers: number }> = [];
 
     for (let i = days - 1; i >= 0; i--) {
-      const d = new Date();
+      const d = new Date(startOfToday);
       d.setDate(d.getDate() - i);
+      const dayKey = toDayKey(d);
       const dateStr = d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
-
-      // Daily simulated curve scaled with user growth & project count
-      const baseFactor = Math.max(1, Math.floor(totalUsers / 3));
-      const dailyGen = Math.round((Math.sin(i * 0.5) + 1.5) * baseFactor);
-      const dailyUsers = i === 0 ? newUsersToday : (i % 4 === 0 ? 1 : 0);
-      const dailyRev = Math.round((estimatedMRR / days) * (1 + (Math.cos(i * 0.3) * 0.2)));
 
       timeSeriesData.push({
         date: dateStr,
-        generations: dailyGen,
-        revenue: dailyRev,
-        newUsers: dailyUsers,
+        generations: projectsByDay.get(dayKey) || 0,
+        revenue: Number((revenueByDay.get(dayKey) || 0).toFixed(2)),
+        newUsers: usersByDay.get(dayKey) || 0,
       });
     }
+
+    const todayKey = toDayKey(startOfToday);
 
     // Role Distribution (Donut Chart)
     const roleDistribution = roles.map((r) => ({
@@ -488,7 +563,7 @@ export async function getAnalytics(req: Request, res: Response) {
       name: u.name || 'Sem nome',
       email: u.email,
       role: u.role?.name || 'User',
-      plan: u.plan?.name || 'Essencial',
+      plan: u.plan?.name || 'Sem plano',
       projectsCount: u._count.projects,
       generationsThisMonth: u.generationsThisMonth,
     }));
@@ -504,8 +579,8 @@ export async function getAnalytics(req: Request, res: Response) {
       },
       badges: {
         newUsersToday,
-        aiGenerationsToday: Math.round(totalGenerations / Math.max(1, days)),
-        activePlansCount: usersWithPlan.length,
+        aiGenerationsToday: projectsByDay.get(todayKey) || 0,
+        activePlansCount: activePaidUsersCount,
         alertCount: alertUsersCount,
       },
       timeSeries: timeSeriesData,

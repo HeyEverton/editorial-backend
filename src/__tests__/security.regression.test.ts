@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import jwt from 'jsonwebtoken';
-import { sanitizeString } from '../lib/validators.js';
+import { sanitizeString, cleanPlainText, validateEmail } from '../lib/validators.js';
+import {
+    needsMonthlyReset,
+    getEffectivePlanLimits,
+    applyBrandingRules,
+    parsePlanMetadataFromDescription,
+    FREE_TASTING_LIMITS,
+} from '../lib/planLimits.js';
+import { CANDIDATE_MODELS, MAX_RAW_TEXT_LENGTH } from '../controllers/ai.controller.js';
 
 // ─────────────────────────────────────────────────────────────
 // REGRESSION TEST: SEC-09 - Sanitização de Strings contra XSS
@@ -9,7 +17,7 @@ import { sanitizeString } from '../lib/validators.js';
 test('SEC-09: sanitizeString deve escapar tags e caracteres perigosos de HTML', () => {
     const maliciousInput = '<script>alert("xss")</script>&foo=\'bar\'/baz';
     const sanitized = sanitizeString(maliciousInput);
-    
+
     assert.strictEqual(malitizedHasTag(sanitized), false);
     assert.strictEqual(sanitized.includes('&lt;script&gt;'), true);
     assert.strictEqual(sanitized.includes('&amp;'), true);
@@ -20,6 +28,16 @@ test('SEC-09: sanitizeString deve escapar tags e caracteres perigosos de HTML', 
 function malitizedHasTag(str: string): boolean {
     return str.includes('<script>') || str.includes('</script>');
 }
+
+// ─────────────────────────────────────────────────────────────
+// REGRESSION TEST: cleanPlainText preserva apóstrofos (ex: D'Ávila)
+// ─────────────────────────────────────────────────────────────
+test("cleanPlainText deve limpar espaços sem corromper nomes com apóstrofo como D'Ávila", () => {
+    assert.strictEqual(cleanPlainText("  Maria D'Ávila  "), "Maria D'Ávila");
+    assert.strictEqual(cleanPlainText("Joana O'Connor"), "Joana O'Connor");
+    assert.strictEqual(cleanPlainText(undefined), '');
+    assert.strictEqual(validateEmail('  Usuario@Runa.COM  '), true);
+});
 
 // ─────────────────────────────────────────────────────────────
 // REGRESSION TEST: SEC-03 - Fail-Fast em Segredos e Fallback Inseguro
@@ -46,7 +64,7 @@ test('SEC-02: Redefinição de senha sem token ou com token inválido deve ser b
 
     // 1. Simulação: Token forjado com finalidade errada
     const forgedToken = jwt.sign({ id: 'user-123', email: 'test@example.com', purpose: 'login' }, validSecret);
-    
+
     const decoded: any = jwt.verify(forgedToken, validSecret);
     const isAllowedForReset = decoded && decoded.purpose === 'password_reset' && decoded.id;
     assert.strictEqual(isAllowedForReset, false);
@@ -98,17 +116,10 @@ test('SEC-07: Webhook Asaas deve rejeitar se o token estiver ausente, nulo ou in
         return true;
     }
 
-    // Se a env var não estiver configurada no servidor: REJEITA
     assert.strictEqual(validateWebhook(undefined, 'qualquer_token'), false);
     assert.strictEqual(validateWebhook('', 'qualquer_token'), false);
-
-    // Se o invasor não enviar token: REJEITA
     assert.strictEqual(validateWebhook('segredo_webhook_oficial', undefined), false);
-
-    // Se o token for incorreto: REJEITA
     assert.strictEqual(validateWebhook('segredo_webhook_oficial', 'token_errado'), false);
-
-    // Se o token for idêntico ao configurado: ACEITA
     assert.strictEqual(validateWebhook('segredo_webhook_oficial', 'segredo_webhook_oficial'), true);
 });
 
@@ -130,4 +141,202 @@ test('SEC-10: Protocolo de imagem deve rejeitar esquemas inseguros (javascript:,
     assert.strictEqual(getSafeImageUrl('data:text/html,<script>alert(1)</script>'), null);
     assert.strictEqual(getSafeImageUrl('https://cdn.example.com/logo.png'), 'https://cdn.example.com/logo.png');
     assert.strictEqual(getSafeImageUrl('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==') !== null, true);
+});
+
+// ─────────────────────────────────────────────────────────────
+// REGRESSION TEST: P0-1 - Checkout Anônimo deve emitir JWT
+// ─────────────────────────────────────────────────────────────
+test('P0-1: Checkout anônimo captura isAnonymous antes de atribuir userId e emite JWT válido', () => {
+    const secret = 'super_secret_jwt_key_with_at_least_32_characters_long';
+
+    function simulateAnonymousCheckoutToken(reqUser: { id: string } | undefined, createdUser: { id: string; email: string }) {
+        const isAnonymous = !reqUser?.id;
+        // Mesmo após userId ser atribuído para operações subsequentes, isAnonymous preserva o estado inicial
+        const userId = createdUser.id;
+        assert.ok(userId);
+        return isAnonymous
+            ? jwt.sign({ id: createdUser.id, email: createdUser.email }, secret, { expiresIn: '7d' })
+            : undefined;
+    }
+
+    const anonToken = simulateAnonymousCheckoutToken(undefined, { id: '01JNEWUSER', email: 'novo@useruna.com' });
+    assert.ok(anonToken, 'Visitante anônimo deve receber JWT');
+    const decoded: any = jwt.verify(anonToken!, secret);
+    assert.strictEqual(decoded.id, '01JNEWUSER');
+    assert.strictEqual(decoded.email, 'novo@useruna.com');
+
+    const authToken = simulateAnonymousCheckoutToken({ id: '01JAUTHUSER' }, { id: '01JAUTHUSER', email: 'auth@useruna.com' });
+    assert.strictEqual(authToken, undefined, 'Usuário já autenticado não precisa reemitir token anônimo');
+});
+
+// ─────────────────────────────────────────────────────────────
+// REGRESSION TEST: P0-4 - Metadados de Plano na Descrição do Pagamento
+// ─────────────────────────────────────────────────────────────
+test('P0-4: parsePlanMetadataFromDescription extrai planId e billingCycle com segurança', () => {
+    const descAnual = 'Assinatura Plano Master Black (Anual) - Runa [plan:01JMASTERULID|cycle:anual]';
+    assert.deepStrictEqual(parsePlanMetadataFromDescription(descAnual), {
+        planId: '01JMASTERULID',
+        billingCycle: 'anual',
+    });
+
+    const descMensal = 'Assinatura Plano Elite (Mensal) - Runa [plan:01JELITEULID|cycle:mensal]';
+    assert.deepStrictEqual(parsePlanMetadataFromDescription(descMensal), {
+        planId: '01JELITEULID',
+        billingCycle: 'mensal',
+    });
+
+    assert.deepStrictEqual(parsePlanMetadataFromDescription('Descrição legada sem tag'), {});
+    assert.deepStrictEqual(parsePlanMetadataFromDescription(null), {});
+});
+
+// ─────────────────────────────────────────────────────────────
+// REGRESSION TEST: Reset Mensal de Gerações
+// ─────────────────────────────────────────────────────────────
+test('needsMonthlyReset detecta corretamente virada de mês ou ano', () => {
+    const now = new Date('2026-05-15T12:00:00Z');
+    assert.strictEqual(needsMonthlyReset(new Date('2026-05-01T00:00:00Z'), now), false);
+    assert.strictEqual(needsMonthlyReset(new Date('2026-04-30T23:59:59Z'), now), true);
+    assert.strictEqual(needsMonthlyReset(new Date('2025-05-15T12:00:00Z'), now), true);
+    assert.strictEqual(needsMonthlyReset(null, now), true);
+});
+
+// ─────────────────────────────────────────────────────────────
+// REGRESSION TEST: Enforcement de subscriptionStatus e Planos
+// ─────────────────────────────────────────────────────────────
+test('getEffectivePlanLimits aplica Degustação Gratuita para INACTIVE/PENDING e libera ACTIVE/Admin', () => {
+    const essencialPlan = { id: 'p1', name: 'Essencial', slug: 'essencial', maxGenerationsPerMonth: 10, maxProjects: 5 };
+    const elitePlan = { id: 'p2', name: 'Elite', slug: 'elite', maxGenerationsPerMonth: -1, maxProjects: 10 };
+
+    // Usuário INACTIVE ou PENDING (mesmo se tiver plan vinculado) fica em Degustação Gratuita (1/1)
+    const inactiveLimits = getEffectivePlanLimits({
+        role: { name: 'User' },
+        plan: essencialPlan,
+        subscriptionStatus: 'INACTIVE',
+    });
+    assert.strictEqual(inactiveLimits.hasActivePaidPlan, false);
+    assert.strictEqual(inactiveLimits.maxGenerationsPerMonth, FREE_TASTING_LIMITS.maxGenerationsPerMonth);
+    assert.strictEqual(inactiveLimits.maxProjects, FREE_TASTING_LIMITS.maxProjects);
+
+    const pendingLimits = getEffectivePlanLimits({
+        role: { name: 'User' },
+        plan: elitePlan,
+        subscriptionStatus: 'PENDING',
+    });
+    assert.strictEqual(pendingLimits.hasActivePaidPlan, false);
+    assert.strictEqual(pendingLimits.maxGenerationsPerMonth, 1);
+    assert.strictEqual(pendingLimits.maxProjects, 1);
+
+    // Usuário ACTIVE recebe os limites reais do seu plano
+    const activeEliteLimits = getEffectivePlanLimits({
+        role: { name: 'User' },
+        plan: elitePlan,
+        subscriptionStatus: 'ACTIVE',
+    });
+    assert.strictEqual(activeEliteLimits.hasActivePaidPlan, true);
+    assert.strictEqual(activeEliteLimits.maxGenerationsPerMonth, -1);
+    assert.strictEqual(activeEliteLimits.maxProjects, 10);
+
+    // Admin System e Administrator não sofrem trava de assinatura
+    const adminLimits = getEffectivePlanLimits({
+        role: { name: 'Admin System' },
+        plan: null,
+        subscriptionStatus: 'INACTIVE',
+    });
+    assert.strictEqual(adminLimits.isAdmin, true);
+    assert.strictEqual(adminLimits.maxGenerationsPerMonth, -1);
+    assert.strictEqual(adminLimits.maxProjects, -1);
+});
+
+// ─────────────────────────────────────────────────────────────
+// REGRESSION TEST: Branding Elite vs White-Label Master vs Essencial
+// ─────────────────────────────────────────────────────────────
+test('applyBrandingRules libera assinaturas/marca d agua no Elite, libera tudo no Master Black e bloqueia Essencial/Inativo', () => {
+    const rawContent = () => ({
+        title: 'Editorial',
+        settings: {
+            companyName: 'Agência XPTO',
+            watermarkImage: 'https://cdn.example.com/watermark.png',
+            designerSignature: 'Designer Ana',
+            socialMediaSignature: 'Social João',
+            agencySignature: 'Agência XPTO',
+        },
+    });
+
+    // 1. Master Black ACTIVE (hasWhiteLabel: true) -> acesso completo
+    const masterOut = applyBrandingRules(
+        {
+            role: { name: 'User' },
+            subscriptionStatus: 'ACTIVE',
+            plan: { slug: 'master', maxGenerationsPerMonth: -1, maxProjects: -1, hasWhiteLabel: true },
+        },
+        rawContent()
+    );
+    assert.strictEqual(masterOut.settings.companyName, 'Agência XPTO');
+    assert.strictEqual(masterOut.settings.watermarkImage, 'https://cdn.example.com/watermark.png');
+    assert.strictEqual(masterOut.settings.designerSignature, 'Designer Ana');
+    assert.strictEqual(masterOut.settings.socialMediaSignature, 'Social João');
+    assert.strictEqual(masterOut.settings.agencySignature, 'Agência XPTO');
+
+    // 2. Elite ACTIVE -> trava APENAS companyName = 'RUNA', mantém watermark e assinaturas
+    const eliteOut = applyBrandingRules(
+        {
+            role: { name: 'User' },
+            subscriptionStatus: 'ACTIVE',
+            plan: { slug: 'elite', maxGenerationsPerMonth: -1, maxProjects: 10, hasWhiteLabel: false },
+        },
+        rawContent()
+    );
+    assert.strictEqual(eliteOut.settings.companyName, 'RUNA');
+    assert.strictEqual(eliteOut.settings.watermarkImage, 'https://cdn.example.com/watermark.png');
+    assert.strictEqual(eliteOut.settings.designerSignature, 'Designer Ana');
+    assert.strictEqual(eliteOut.settings.socialMediaSignature, 'Social João');
+    assert.strictEqual(eliteOut.settings.agencySignature, 'Agência XPTO');
+
+    // 3. Essencial ACTIVE -> trava companyName = 'RUNA' e limpa marca d'água e assinaturas
+    const essencialOut = applyBrandingRules(
+        {
+            role: { name: 'User' },
+            subscriptionStatus: 'ACTIVE',
+            plan: { slug: 'essencial', maxGenerationsPerMonth: 10, maxProjects: 5, hasWhiteLabel: false },
+        },
+        rawContent()
+    );
+    assert.strictEqual(essencialOut.settings.companyName, 'RUNA');
+    assert.strictEqual(essencialOut.settings.watermarkImage, '');
+    assert.strictEqual(essencialOut.settings.designerSignature, '');
+    assert.strictEqual(essencialOut.settings.socialMediaSignature, '');
+    assert.strictEqual(essencialOut.settings.agencySignature, '');
+
+    // 4. Master Black INACTIVE -> sem assinatura ativa, cai na regra de bloqueio
+    const inactiveMasterOut = applyBrandingRules(
+        {
+            role: { name: 'User' },
+            subscriptionStatus: 'INACTIVE',
+            plan: { slug: 'master', maxGenerationsPerMonth: -1, maxProjects: -1, hasWhiteLabel: true },
+        },
+        rawContent()
+    );
+    assert.strictEqual(inactiveMasterOut.settings.companyName, 'RUNA');
+    assert.strictEqual(inactiveMasterOut.settings.watermarkImage, '');
+    assert.strictEqual(inactiveMasterOut.settings.designerSignature, '');
+
+    // 5. Admin -> acesso irrestrito
+    const adminOut = applyBrandingRules(
+        { role: { name: 'Admin System' }, subscriptionStatus: 'INACTIVE', plan: null },
+        rawContent()
+    );
+    assert.strictEqual(adminOut.settings.companyName, 'Agência XPTO');
+    assert.strictEqual(adminOut.settings.watermarkImage, 'https://cdn.example.com/watermark.png');
+});
+
+// ─────────────────────────────────────────────────────────────
+// REGRESSION TEST: Validação de Modelos Oficiais Gemini e Limite de Texto
+// ─────────────────────────────────────────────────────────────
+test('AI Controller deve usar apenas modelos Gemini oficiais válidos e limitar rawText a 15000 caracteres', () => {
+    assert.deepStrictEqual([...CANDIDATE_MODELS], [
+        'gemini-2.5-flash',
+        'gemini-2.5-flash-lite',
+        'gemini-2.0-flash',
+    ]);
+    assert.strictEqual(MAX_RAW_TEXT_LENGTH, 15000);
 });

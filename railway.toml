@@ -2,5 +2,5 @@
 builder = "NIXPACKS"
 
 [deploy]
-startCommand = "npx prisma db push && npm run seed && npm start"
+startCommand = "npx prisma migrate deploy && npm start"
 

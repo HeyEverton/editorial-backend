@@ -77,6 +77,8 @@ export interface AsaasOneTimePaymentParams {
     description: string;
     dueDate?: string;
     externalReference?: string;
+    installmentCount?: number;
+    installmentValue?: number;
     creditCard?: AsaasCreditCard;
     creditCardHolderInfo?: AsaasCreditCardHolderInfo;
 }

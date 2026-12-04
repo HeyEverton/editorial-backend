@@ -21,7 +21,7 @@ async function main() {
       priceAnual: 670,
       maxGenerationsPerMonth: 10,
       maxProjects: 5,
-      hasA3Export: true,
+      hasA3Export: false,
       hasWhiteLabel: false,
       asaasPlanId: 'plan_asaas_essencial_mock',
       items: [
@@ -85,7 +85,10 @@ async function main() {
     if (!existing) {
       dbPlans[p.slug] = await prisma.plan.create({ data: p });
     } else {
-      dbPlans[p.slug] = existing;
+      dbPlans[p.slug] = await prisma.plan.update({
+        where: { id: existing.id },
+        data: { hasA3Export: p.hasA3Export },
+      });
     }
   }
   console.log('[SEED] Planos sincronizados.');
@@ -181,7 +184,7 @@ async function main() {
     });
   }
 
-  // User tem permissão padrão para profile, projects, ai, auth
+  // User tem permissão padrão para profile, projects, ai, auth e leitura de analytics pessoal
   const userSubjects = ['auth', 'profile', 'projects', 'ai'];
   for (const s of userSubjects) {
     if (dbPermissions[s]) {
@@ -201,6 +204,25 @@ async function main() {
         },
       });
     }
+  }
+
+  // Permissão restrita de analytics para User (apenas 'read' para Analytics Pessoal)
+  if (dbPermissions['analytics']) {
+    await prisma.rolePermission.upsert({
+      where: {
+        roleId_permissionId: {
+          roleId: dbRoles['User'].id,
+          permissionId: dbPermissions['analytics'].id,
+        },
+      },
+      update: { actions: ['read'] },
+      create: {
+        id: generateUlid(),
+        roleId: dbRoles['User'].id,
+        permissionId: dbPermissions['analytics'].id,
+        actions: ['read'],
+      },
+    });
   }
 
   console.log('[SEED] Vínculos de permissões/perfis concluídos.');

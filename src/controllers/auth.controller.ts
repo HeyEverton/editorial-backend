@@ -2,6 +2,9 @@ import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
 import { prisma } from '../lib/prisma.js';
 import { generateUlid } from '../lib/ulid.js';
+import { cleanPlainText } from '../lib/validators.js';
+import { ensureMonthlyGenerationReset, getEffectivePlanLimits } from '../lib/planLimits.js';
+import { emailService } from '../services/email.service.js';
 import dotenv from 'dotenv';
 import { Request, Response } from 'express';
 import { AuthRequest, JWT_SECRET } from '../middleware/auth.middleware.js';
@@ -34,10 +37,18 @@ async function getUserPayload(userId: string) {
 
     if (!user) return null;
 
+    await ensureMonthlyGenerationReset(user);
+
     const permissions = user.role?.rolePermissions.map(rp => ({
         subject: rp.permission.subject,
         actions: rp.actions
     })) || [];
+
+    const subscriptionStatus = user.subscriptionStatus || 'INACTIVE';
+    const isActive =
+        subscriptionStatus === 'ACTIVE' ||
+        user.role?.name === 'Admin System' ||
+        user.role?.name === 'Administrator';
 
     return {
         id: user.id,
@@ -49,6 +60,10 @@ async function getUserPayload(userId: string) {
         role: user.role ? user.role.name : 'User',
         roleId: user.roleId,
         isSystemAdmin: user.role?.name === 'Admin System',
+        isActive,
+        subscriptionStatus,
+        subscriptionDueDate: user.subscriptionDueDate,
+        asaasSubscriptionId: user.asaasSubscriptionId,
         permissions,
         plan: user.plan ? {
             id: user.plan.id,
@@ -76,16 +91,24 @@ export async function register(req: Request, res: Response) {
             });
         }
 
+        const normalizedEmail = String(email).trim().toLowerCase();
         const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-        if (!emailRegex.test(email)) {
+        if (!emailRegex.test(normalizedEmail)) {
             return res.status(400).json({
                 error: 'Email inválido',
                 message: 'Por favor, forneça um email válido.'
             });
         }
 
+        if (typeof senha !== 'string' || senha.length < 6) {
+            return res.status(400).json({
+                error: 'Senha muito curta',
+                message: 'A senha deve ter pelo menos 6 caracteres.'
+            });
+        }
+
         const existingUser = await prisma.user.findUnique({
-            where: { email }
+            where: { email: normalizedEmail }
         });
         if (existingUser) {
             return res.status(409).json({
@@ -94,21 +117,22 @@ export async function register(req: Request, res: Response) {
             });
         }
 
-        // Buscar cargo "User" e plano "essencial" padrão
+        // Buscar cargo padrão "User" — plano pago só é atribuído após confirmação de pagamento
         const defaultRole = await prisma.role.findUnique({ where: { name: 'User' } });
-        const defaultPlan = await prisma.plan.findUnique({ where: { slug: 'essencial' } });
 
         const senhaHash = await bcrypt.hash(senha, SALT_ROUNDS);
         const newUserId = generateUlid();
+        const cleanedName = cleanPlainText(nome) || normalizedEmail.split('@')[0];
 
         const user = await prisma.user.create({
             data: {
                 id: newUserId,
-                email,
+                email: normalizedEmail,
                 passwordHash: senhaHash,
-                name: nome,
+                name: cleanedName,
                 roleId: defaultRole?.id,
-                planId: defaultPlan?.id,
+                planId: null,
+                subscriptionStatus: 'INACTIVE',
                 billingCycle: 'mensal'
             }
         });
@@ -146,8 +170,10 @@ export async function login(req: Request, res: Response) {
             });
         }
 
+        const normalizedEmail = String(email).trim().toLowerCase();
+
         const user = await prisma.user.findUnique({
-            where: { email }
+            where: { email: normalizedEmail }
         });
         if (!user) {
             return res.status(401).json({
@@ -216,31 +242,32 @@ export async function updateProfile(req: AuthRequest, res: Response) {
 
         const updateData: any = {};
 
-        if (nome !== undefined) updateData.name = nome;
+        if (nome !== undefined) updateData.name = cleanPlainText(nome);
         if (phone !== undefined) updateData.phone = phone;
         if (cpf !== undefined) updateData.cpf = cpf;
 
         if (email) {
+            const normalizedEmail = String(email).trim().toLowerCase();
             const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-            if (!emailRegex.test(email)) {
+            if (!emailRegex.test(normalizedEmail)) {
                 return res.status(400).json({
                     error: 'Email inválido',
                     message: 'Por favor, forneça um email válido.'
                 });
             }
 
-            const existingUser = await prisma.user.findUnique({ where: { email } });
+            const existingUser = await prisma.user.findUnique({ where: { email: normalizedEmail } });
             if (existingUser && existingUser.id !== userId) {
                 return res.status(409).json({
                     error: 'Email em uso',
                     message: 'Este email já está sendo utilizado por outra conta.'
                 });
             }
-            updateData.email = email;
+            updateData.email = normalizedEmail;
         }
 
         if (senha) {
-            if (senha.length < 6) {
+            if (typeof senha !== 'string' || senha.length < 6) {
                 return res.status(400).json({
                     error: 'Senha muito curta',
                     message: 'A senha deve ter pelo menos 6 caracteres.'
@@ -278,15 +305,18 @@ export async function getUserAnalytics(req: AuthRequest, res: Response) {
 
         const user = await prisma.user.findUnique({
             where: { id: userId },
-            include: { plan: true, projects: true }
+            include: { role: true, plan: true, projects: true }
         });
 
         if (!user) {
             return res.status(404).json({ error: 'Usuário não encontrado.' });
         }
 
+        await ensureMonthlyGenerationReset(user);
+        const limits = getEffectivePlanLimits(user);
+
         const totalProjects = user.projects.length;
-        const maxGenerations = user.plan?.maxGenerationsPerMonth || 50;
+        const maxGenerations = limits.maxGenerationsPerMonth;
         const tokensLeft = user.tokens;
         const generationsThisMonth = user.generationsThisMonth;
 
@@ -332,7 +362,7 @@ export async function getUserAnalytics(req: AuthRequest, res: Response) {
             const d = new Date();
             d.setDate(d.getDate() - i);
             const dateStr = d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' });
-            
+
             // Contagem de gerações/projetos do próprio usuário naquele dia
             const dayGenCount = user.projects.filter(p => {
                 const pDate = new Date(p.createdAt);
@@ -359,7 +389,7 @@ export async function getUserAnalytics(req: AuthRequest, res: Response) {
             user: {
                 name: user.name,
                 email: user.email,
-                planName: user.plan?.name || 'Essencial',
+                planName: limits.planName,
                 tokensLeft,
                 generationsThisMonth,
                 maxGenerations,
@@ -377,7 +407,7 @@ export async function getUserAnalytics(req: AuthRequest, res: Response) {
 }
 
 /**
- * Emite token temporário seguro de redefinição de senha (válido por 15 minutos).
+ * Emite token temporário seguro de redefinição de senha (válido por 15 minutos) e envia e-mail.
  */
 export async function forgotPassword(req: Request, res: Response) {
     try {
@@ -389,7 +419,7 @@ export async function forgotPassword(req: Request, res: Response) {
         const cleanEmail = String(email).trim().toLowerCase();
         const user = await prisma.user.findUnique({ where: { email: cleanEmail } });
 
-        const genericMessage = 'Se o e-mail estiver cadastrado, o token de redefinição foi gerado.';
+        const genericMessage = 'Se o e-mail estiver cadastrado, enviamos as instruções de redefinição de senha.';
 
         if (!user) {
             return res.json({ message: genericMessage });
@@ -401,7 +431,17 @@ export async function forgotPassword(req: Request, res: Response) {
             { expiresIn: '15m' }
         );
 
-        console.log(`[AUTH] Token de redefinição emitido para ${user.email}: ${resetToken}`);
+        const frontendUrl = (process.env.FRONTEND_URL || 'http://localhost:5173')
+            .split(',')[0]
+            .trim()
+            .replace(/\/+$/, '');
+        const resetLink = `${frontendUrl}/elite/auth/login?resetToken=${encodeURIComponent(resetToken)}`;
+
+        await emailService.sendPasswordResetEmail(user.email, resetLink, resetToken);
+
+        if (process.env.NODE_ENV !== 'production') {
+            console.log(`[AUTH] Token de redefinição emitido para ${user.email}: ${resetToken}`);
+        }
 
         return res.json({
             message: genericMessage,
@@ -490,4 +530,3 @@ export async function resetPassword(req: Request, res: Response) {
         return res.status(500).json({ error: 'Erro ao redefinir a senha.' });
     }
 }
-

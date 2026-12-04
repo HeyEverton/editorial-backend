@@ -1,26 +1,18 @@
 import { Response } from 'express';
 import { prisma } from '../lib/prisma.js';
 import { generateUlid } from '../lib/ulid.js';
+import { applyBrandingRules } from '../lib/planLimits.js';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 
 async function enforceWhiteLabelLimit(userId: string, content: any): Promise<any> {
     if (!content || typeof content !== 'object') return content || {};
-    
+
     const user = await prisma.user.findUnique({
         where: { id: userId },
-        include: { plan: true }
+        include: { role: true, plan: true }
     });
 
-    const hasWhiteLabel = user?.plan?.hasWhiteLabel || false;
-
-    // Se o plano não possuir White-Label, bloqueia personalização da marca Runa
-    if (!hasWhiteLabel && content.settings) {
-        content.settings.companyName = 'RUNA';
-        content.settings.designerSignature = '';
-        content.settings.agencySignature = '';
-    }
-
-    return content;
+    return applyBrandingRules(user, content);
 }
 
 export async function createProject(req: AuthRequest, res: Response) {

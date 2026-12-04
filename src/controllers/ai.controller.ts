@@ -23,13 +23,28 @@ REGRAS DE OURO:
 7. REELS: Inclua sempre o campo 'transition' (ex: corte seco, zoom lento) e 'audioSuggestion' (ex: áudio em alta, trilha elegante).
 8. SEM EMOJIS: Não inclua emojis nem ícones pictóricos em nenhum título, texto, gancho, legenda ou instrução.`;
 
-// Lista de modelos oficiais e 100% testados na API do servidor
-const CANDIDATE_MODELS = [
-    'gemini-3.7-flash',
-    'gemini-flash-lite-latest',
-    'gemini-flash-latest',
-    'gemini-3.5-flash'
-];
+// Lista de modelos oficiais suportados na API Gemini
+export const CANDIDATE_MODELS = [
+    'gemini-2.5-flash',
+    'gemini-2.5-flash-lite',
+    'gemini-2.0-flash'
+] as const;
+
+export const MAX_RAW_TEXT_LENGTH = 15000;
+const MODEL_TIMEOUT_MS = 60_000;
+
+function withTimeout<T>(promise: Promise<T>, ms: number, modelName: string): Promise<T> {
+    let timeoutId: NodeJS.Timeout | undefined;
+    const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(() => {
+            reject(new Error(`Timeout após ${ms / 1000}s ao chamar o modelo ${modelName}`));
+        }, ms);
+    });
+
+    return Promise.race([promise, timeoutPromise]).finally(() => {
+        if (timeoutId) clearTimeout(timeoutId);
+    });
+}
 
 export async function generateEditorialDocument(req: Request, res: Response): Promise<void> {
     try {
@@ -40,9 +55,17 @@ export async function generateEditorialDocument(req: Request, res: Response): Pr
             return;
         }
 
-        const apiKey = process.env.GEMINI_API_KEY || process.env.VITE_GEMINI_API_KEY;
+        if (rawText.length > MAX_RAW_TEXT_LENGTH) {
+            res.status(400).json({
+                error: 'Texto muito longo',
+                message: `O texto enviado excede o limite máximo de ${MAX_RAW_TEXT_LENGTH} caracteres.`
+            });
+            return;
+        }
+
+        const apiKey = process.env.GEMINI_API_KEY;
         if (!apiKey) {
-            res.status(500).json({ error: 'Chave API não configurada no servidor.' });
+            res.status(500).json({ error: 'Chave API GEMINI_API_KEY não configurada no servidor.' });
             return;
         }
 
@@ -155,16 +178,20 @@ export async function generateEditorialDocument(req: Request, res: Response): Pr
         for (const modelName of CANDIDATE_MODELS) {
             try {
                 console.log(`[AI Controller] Iniciando geração com modelo: ${modelName}`);
-                const response = await ai.models.generateContent({
-                    model: modelName,
-                    contents: rawText,
-                    config: {
-                        systemInstruction: finalInstruction,
-                        responseMimeType: 'application/json',
-                        responseSchema: schemaConfig,
-                        temperature: 0.7,
-                    }
-                });
+                const response = await withTimeout(
+                    ai.models.generateContent({
+                        model: modelName,
+                        contents: rawText,
+                        config: {
+                            systemInstruction: finalInstruction,
+                            responseMimeType: 'application/json',
+                            responseSchema: schemaConfig,
+                            temperature: 0.7,
+                        }
+                    }),
+                    MODEL_TIMEOUT_MS,
+                    modelName
+                );
 
                 if (response.text && response.text.trim()) {
                     responseText = response.text;

@@ -130,7 +130,7 @@ export class AsaasPaymentService {
     }
 
     /**
-     * Cria uma cobrança avulsa (ex: Pix instantâneo).
+     * Cria uma cobrança avulsa ou parcelada (ex: Pix instantâneo ou Cartão parcelado no anual).
      */
     async createOneTimePayment(params: AsaasOneTimePaymentParams): Promise<AsaasPaymentResponse> {
         try {
@@ -139,11 +139,18 @@ export class AsaasPaymentService {
             const payload: any = {
                 customer: params.customerId,
                 billingType: params.billingType,
-                value: params.value,
                 dueDate,
                 description: params.description,
                 externalReference: params.externalReference,
             };
+
+            if (params.installmentCount && params.installmentCount > 1) {
+                payload.installmentCount = params.installmentCount;
+                payload.installmentValue =
+                    params.installmentValue ?? Number((params.value / params.installmentCount).toFixed(2));
+            } else {
+                payload.value = params.value;
+            }
 
             if (params.billingType === 'CREDIT_CARD') {
                 if (!params.creditCard || !params.creditCardHolderInfo) {
