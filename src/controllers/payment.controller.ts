@@ -12,6 +12,7 @@ import {
     ParsedPlanMetadata,
 } from '../lib/planLimits.js';
 import { resolvePlanSlugAlias } from '../lib/planCatalog.js';
+import { sendMetaPurchaseEvent } from '../services/metaCapi.service.js';
 
 export { parsePlanMetadataFromDescription, type ParsedPlanMetadata };
 
@@ -734,6 +735,16 @@ export const handleWebhook = async (req: Request, res: Response) => {
                     paymentDate,
                     asaasSubscriptionId: effectiveSubId,
                 });
+
+                // Conversão server-side Meta CAPI (deduplicada por payment.id; não bloqueia webhook)
+                sendMetaPurchaseEvent({
+                    eventId: payment.id,
+                    email: user.email,
+                    phone: user.phone,
+                    value: Number(payment.value || 0),
+                    currency: 'BRL',
+                    contentName: effectiveDescription || 'Assinatura Runa',
+                }).catch(() => {});
             }
 
             if (transaction) {

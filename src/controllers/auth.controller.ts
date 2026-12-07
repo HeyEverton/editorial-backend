@@ -158,6 +158,9 @@ export async function register(req: Request, res: Response) {
 
         const userPayload = await getUserPayload(user.id);
 
+        // Envio não-bloqueante de boas-vindas (quando RESEND_API_KEY estiver configurada)
+        emailService.sendWelcomeEmail(user.email, user.name).catch(() => {});
+
         res.status(201).json({
             message: 'Usuário criado com sucesso',
             token,

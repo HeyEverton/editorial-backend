@@ -78,6 +78,72 @@ class EmailService {
 
     return { sent: false, provider: 'console' };
   }
+
+  async sendWelcomeEmail(to: string, nome?: string | null): Promise<EmailSendResult> {
+    const apiKey = process.env.RESEND_API_KEY;
+    const from = process.env.EMAIL_FROM || 'Runa <noreply@useruna.com>';
+    const frontendUrl = (process.env.FRONTEND_URL || 'https://useruna.com').replace(/\/+$/, '');
+    const createLink = `${frontendUrl}/elite/criar`;
+    const firstName = (nome || '').trim().split(/\s+/)[0] || 'por aqui';
+
+    if (apiKey) {
+      try {
+        const response = await axios.post(
+          RESEND_ENDPOINT,
+          {
+            from,
+            to: [to],
+            subject: 'Bem-vindo à Runa — monte seu primeiro Dossiê Runa',
+            html: `
+              <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; max-width: 560px; margin: 0 auto; padding: 36px 28px; color: #1A1817; background: #FAF7F2; border: 1px solid #DDD5C7; border-radius: 12px;">
+                <p style="margin: 0 0 8px; font-size: 11px; letter-spacing: 0.18em; text-transform: uppercase; color: #8C857D;">RUNA · PLANEJAMENTO EDITORIAL</p>
+                <h2 style="margin: 0 0 16px; font-size: 24px; color: #1A1817;">Que bom ter você ${firstName === 'por aqui' ? 'por aqui' : `por aqui, ${firstName}`}.</h2>
+                <p style="margin: 0 0 16px; line-height: 1.65; color: #57524C;">
+                  Sua conta gratuita já inclui <strong>1 planejamento completo no Dossiê Runa</strong>, com 1 cliente salvo e exportação em PDF.
+                </p>
+                <p style="margin: 0 0 24px; line-height: 1.65; color: #57524C;">
+                  Responda as 5 perguntas sobre o seu cliente e veja o cronograma, legendas, roteiros e direção de arte prontos em minutos.
+                </p>
+                <p style="margin: 24px 0;">
+                  <a href="${createLink}" style="display: inline-block; padding: 13px 26px; background: #1A1817; color: #F5F0E6; text-decoration: none; border-radius: 8px; font-weight: 700; font-size: 13px; letter-spacing: 0.08em; text-transform: uppercase;">
+                    Criar meu primeiro Dossiê Runa
+                  </a>
+                </p>
+                <p style="margin: 24px 0 0; font-size: 12px; color: #8C857D; line-height: 1.5;">
+                  Precisa de ajuda? Responda este e-mail ou escreva para contato@useruna.com.
+                </p>
+              </div>
+            `,
+            text: `Bem-vindo à Runa!\n\nSua conta gratuita já inclui 1 planejamento completo no Dossiê Runa, com 1 cliente salvo e exportação em PDF.\n\nComece agora em: ${createLink}\n\nQualquer dúvida, fale com contato@useruna.com.`,
+          },
+          {
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              'Content-Type': 'application/json',
+            },
+            timeout: 10000,
+          }
+        );
+
+        return {
+          sent: true,
+          provider: 'resend',
+          id: response.data?.id,
+        };
+      } catch (error: any) {
+        console.error(
+          '[EmailService] Falha ao enviar e-mail de boas-vindas via Resend:',
+          error?.response?.data || error?.message || error
+        );
+        return { sent: false, provider: 'resend' };
+      }
+    }
+
+    if (process.env.NODE_ENV !== 'production') {
+      console.log(`[EmailService] RESEND_API_KEY ausente (modo dev). Boas-vindas para ${to} -> ${createLink}`);
+    }
+    return { sent: false, provider: 'console' };
+  }
 }
 
 export const emailService = new EmailService();
