@@ -162,6 +162,8 @@ export async function ensureRunaSchema(): Promise<void> {
     { table: 'Project', name: 'proposalLastViewedAt', definition: 'DATETIME(3) NULL' },
     { table: 'Project', name: 'productionToken', definition: 'VARCHAR(191) NULL' },
     { table: 'Project', name: 'productionEnabled', definition: 'BOOLEAN NOT NULL DEFAULT false' },
+    { table: 'Project', name: 'isEdited', definition: 'BOOLEAN NOT NULL DEFAULT false' },
+    { table: 'Project', name: 'editedAt', definition: 'DATETIME(3) NULL' },
 
     // ProjectSessionFeedback (Status de Produção & Link de Brutos)
     { table: 'ProjectSessionFeedback', name: 'productionStatus', definition: "VARCHAR(191) NOT NULL DEFAULT 'TODO'" },
@@ -175,6 +177,18 @@ export async function ensureRunaSchema(): Promise<void> {
       );
       console.log(`[SCHEMA] Coluna ${col.table}.${col.name} adicionada.`);
     }
+  }
+
+  // Garantir que Project.isEdited nunca tenha NULL em registros antigos (ex: se criada manualmente como nullable)
+  try {
+    if (await columnExists('Project', 'isEdited')) {
+      await prisma.$executeRawUnsafe(`UPDATE \`Project\` SET \`isEdited\` = 0 WHERE \`isEdited\` IS NULL`);
+      await prisma.$executeRawUnsafe(
+        `ALTER TABLE \`Project\` MODIFY COLUMN \`isEdited\` BOOLEAN NOT NULL DEFAULT false`
+      );
+    }
+  } catch (err: any) {
+    console.warn('[SCHEMA] Aviso ao normalizar Project.isEdited:', err?.message || err);
   }
 
   // 5. Garantir índices únicos de forma idempotente
