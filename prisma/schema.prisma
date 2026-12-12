@@ -186,6 +186,8 @@ model Project {
   proposalLastViewedAt    DateTime?
   productionToken         String?                  @unique
   productionEnabled       Boolean                  @default(false)
+  isEdited                Boolean                  @default(false)
+  editedAt                DateTime?
   createdAt               DateTime                 @default(now())
   updatedAt               DateTime                 @updatedAt
   user                    User                     @relation(fields: [userId], references: [id], onDelete: Cascade)

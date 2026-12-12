@@ -17,7 +17,7 @@ async function enforceWhiteLabelLimit(userId: string, content: any): Promise<any
 
 export async function createProject(req: AuthRequest, res: Response) {
     try {
-        const { name, shortDescription, content, clientId } = req.body;
+        const { name, shortDescription, content, clientId, isEdited } = req.body;
 
         if (!name) {
             return res.status(400).json({
@@ -39,6 +39,8 @@ export async function createProject(req: AuthRequest, res: Response) {
 
         const sanitizedContent = await enforceWhiteLabelLimit(req.user.id, content);
 
+        const wasManuallyEdited = Boolean(isEdited);
+
         const project = await prisma.project.create({
             data: {
                 id: generateUlid(),
@@ -46,7 +48,9 @@ export async function createProject(req: AuthRequest, res: Response) {
                 shortDescription: shortDescription || '',
                 content: sanitizedContent,
                 userId: req.user.id,
-                clientId: validatedClientId
+                clientId: validatedClientId,
+                isEdited: wasManuallyEdited,
+                editedAt: wasManuallyEdited ? new Date() : null,
             },
             include: {
                 client: { select: { id: true, name: true, niche: true, whatsapp: true } },
@@ -128,7 +132,7 @@ export async function getProjectById(req: AuthRequest, res: Response) {
 export async function updateProject(req: AuthRequest, res: Response) {
     try {
         const { id } = req.params;
-        const { name, shortDescription, content, clientId } = req.body;
+        const { name, shortDescription, content, clientId, isEdited } = req.body;
 
         const existingProject = await prisma.project.findFirst({
             where: {
@@ -164,13 +168,21 @@ export async function updateProject(req: AuthRequest, res: Response) {
             finalContent = await enforceWhiteLabelLimit(req.user.id, content);
         }
 
+        const marksEdited =
+            existingProject.isEdited ||
+            Boolean(isEdited) ||
+            content !== undefined ||
+            (name !== undefined && name !== existingProject.name);
+
         const updatedProject = await prisma.project.update({
             where: { id: String(id) },
             data: {
                 name: name !== undefined ? name : existingProject.name,
                 shortDescription: shortDescription !== undefined ? shortDescription : existingProject.shortDescription,
                 content: finalContent,
-                clientId: validatedClientId
+                clientId: validatedClientId,
+                isEdited: marksEdited,
+                editedAt: marksEdited ? new Date() : existingProject.editedAt,
             },
             include: {
                 client: { select: { id: true, name: true, niche: true, whatsapp: true } },
