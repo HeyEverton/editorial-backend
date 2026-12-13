@@ -28,6 +28,7 @@ import {
     getAdminPlans,
     getAdminUsers,
     getAdminUserById,
+    createAdminUser,
     updateUserRoleAndPlan,
     getAnalytics
 } from './domains/admin/admin.controller.js';
@@ -310,6 +311,7 @@ app.delete('/api/admin/permissions/:id', authenticateToken, checkPermission('del
 app.get('/api/admin/plans', authenticateToken, checkPermission('list', 'users'), getAdminPlans);
 
 app.get('/api/admin/users', authenticateToken, checkPermission('list', 'users'), getAdminUsers);
+app.post('/api/admin/users', authenticateToken, checkPermission('create', 'users'), createAdminUser);
 app.get('/api/admin/users/:id', authenticateToken, checkPermission('read', 'users'), getAdminUserById);
 app.put('/api/admin/users/:id', authenticateToken, checkPermission('edit', 'users'), updateUserRoleAndPlan);
 app.put('/api/admin/users/:id/role-plan', authenticateToken, checkPermission('edit', 'users'), updateUserRoleAndPlan);

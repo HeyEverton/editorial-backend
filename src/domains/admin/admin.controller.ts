@@ -1,6 +1,8 @@
 import { Request, Response } from 'express';
+import bcrypt from 'bcrypt';
 import { prisma } from '../../shared/prisma.js';
 import { generateUlid } from '../../shared/ulid.js';
+import { validateEmail } from '../../shared/validators.js';
 import { isAdminUser } from '../payments/planLimits.js';
 
 function toDayKey(date: Date): string {
@@ -367,6 +369,98 @@ export async function getAdminUserById(req: Request, res: Response) {
   } catch (error) {
     console.error('[Admin getAdminUserById Error]', error);
     res.status(500).json({ error: 'Erro interno ao carregar perfil do usuário.' });
+  }
+}
+
+export async function createAdminUser(req: Request, res: Response) {
+  try {
+    if (!isAdminUser((req as any).userFull)) {
+      return res.status(403).json({
+        error: 'Acesso restrito',
+        message: 'Apenas administradores do sistema podem criar usuários diretamente.',
+      });
+    }
+
+    const {
+      name,
+      email,
+      password,
+      phone,
+      cpf,
+      roleId,
+      planId,
+      tokens,
+      billingCycle,
+      subscriptionStatus,
+    } = req.body || {};
+
+    const cleanName = typeof name === 'string' ? name.trim() : '';
+    const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
+    const cleanPassword = typeof password === 'string' ? password : '';
+
+    if (!cleanName || cleanName.length < 2) {
+      return res.status(400).json({ error: 'Informe o nome completo do usuário.' });
+    }
+    if (!cleanEmail || !validateEmail(cleanEmail)) {
+      return res.status(400).json({ error: 'Informe um e-mail válido.' });
+    }
+    if (!cleanPassword || cleanPassword.length < 6) {
+      return res.status(400).json({ error: 'A senha inicial deve ter no mínimo 6 caracteres.' });
+    }
+
+    const existing = await prisma.user.findUnique({ where: { email: cleanEmail } });
+    if (existing) {
+      return res.status(409).json({ error: 'Já existe um usuário cadastrado com este e-mail.' });
+    }
+
+    let resolvedRoleId: string | null = typeof roleId === 'string' && roleId.trim() ? roleId.trim() : null;
+    if (!resolvedRoleId) {
+      const defaultRole = await prisma.role.findFirst({
+        where: { isSystem: false },
+        orderBy: { createdAt: 'asc' },
+      });
+      resolvedRoleId = defaultRole?.id || null;
+    }
+
+    const resolvedPlanId: string | null = typeof planId === 'string' && planId.trim() ? planId.trim() : null;
+    const allowedStatuses = new Set(['ACTIVE', 'INACTIVE', 'PENDING', 'OVERDUE', 'CANCELLED']);
+    const resolvedStatus =
+      typeof subscriptionStatus === 'string' && allowedStatuses.has(subscriptionStatus.toUpperCase())
+        ? subscriptionStatus.toUpperCase()
+        : resolvedPlanId
+        ? 'ACTIVE'
+        : 'INACTIVE';
+
+    const passwordHash = await bcrypt.hash(cleanPassword, 10);
+
+    const created = await prisma.user.create({
+      data: {
+        id: generateUlid(),
+        name: cleanName,
+        email: cleanEmail,
+        passwordHash,
+        phone: typeof phone === 'string' && phone.trim() ? phone.trim() : null,
+        cpf: typeof cpf === 'string' && cpf.trim() ? cpf.trim() : null,
+        roleId: resolvedRoleId,
+        planId: resolvedPlanId,
+        subscriptionStatus: resolvedStatus,
+        tokens: Number.isFinite(Number(tokens)) ? Number(tokens) : 40,
+        billingCycle: billingCycle === 'anual' ? 'anual' : 'mensal',
+      },
+      include: {
+        role: true,
+        plan: true,
+      },
+    });
+
+    const { passwordHash: _omit, ...safeUser } = created;
+    res.status(201).json({
+      message: 'Usuário criado com sucesso.',
+      user: safeUser,
+    });
+  } catch (error) {
+    console.error('[Admin createAdminUser Error]', error);
+    res.status(500).json({ error: 'Erro interno ao criar usuário.' });
   }
 }
 
