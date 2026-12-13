@@ -1,12 +1,11 @@
 import crypto from 'node:crypto';
 import { Request, Response } from 'express';
-import { GoogleGenAI } from '@google/genai';
 import { prisma } from '../lib/prisma.js';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { generateUlid } from '../lib/ulid.js';
 import { cleanPlainText } from '../lib/validators.js';
 import { getEffectivePlanLimits } from '../lib/planLimits.js';
-import { getCandidateModels } from './ai.controller.js';
+import { generateWithAI } from '../services/ai/ai.service.js';
 import { notifyAgencyViaWhatsApp } from '../services/whatsapp.service.js';
 
 const ALLOWED_BRIEFING_TYPES = new Set(['ONBOARDING', 'MONTHLY_CHECKIN']);
@@ -28,18 +27,6 @@ const ALLOWED_AUDIO_MIME_TYPES = new Set([
 
 function generateBriefingToken(): string {
   return crypto.randomBytes(24).toString('base64url');
-}
-
-function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
-  let timeoutId: NodeJS.Timeout | undefined;
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timeoutId = setTimeout(() => {
-      reject(new Error(`Timeout após ${ms / 1000}s em ${label}`));
-    }, ms);
-  });
-  return Promise.race([promise, timeoutPromise]).finally(() => {
-    if (timeoutId) clearTimeout(timeoutId);
-  });
 }
 
 /**
@@ -408,62 +395,33 @@ export async function transcribePublicBriefingAudio(req: Request, res: Response)
       return;
     }
 
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      res.status(500).json({ error: 'Serviço de transcrição indisponível no momento.' });
-      return;
-    }
-
-    const ai = new GoogleGenAI({ apiKey });
     let transcript = '';
     let successfulModel = '';
-    let lastError: any = null;
 
-    for (const modelName of getCandidateModels()) {
-      try {
-        const response = await withTimeout(
-          ai.models.generateContent({
-            model: modelName,
-            contents: [
-              {
-                role: 'user',
-                parts: [
-                  {
-                    inlineData: {
-                      mimeType: baseMime === 'video/webm' ? 'audio/webm' : baseMime,
-                      data: rawBase64,
-                    },
-                  },
-                  {
-                    text: 'Transcreva este áudio em português do Brasil com fidelidade, clareza e pontuação natural. Remova apenas hesitações excessivas de fala, preservando todas as ideias, ofertas, nomes, números e objeções mencionadas pelo cliente. Retorne apenas a transcrição limpa, sem comentários adicionais e sem emojis.',
-                  },
-                ],
-              },
-            ],
-            config: {
-              temperature: 0.2,
+    try {
+      const result = await generateWithAI({
+        profile: 'fast',
+        parts: [
+          {
+            inlineData: {
+              mimeType: baseMime === 'video/webm' ? 'audio/webm' : baseMime,
+              data: rawBase64,
             },
-          }),
-          45_000,
-          `transcrição (${modelName})`
-        );
-
-        if (response.text && response.text.trim()) {
-          transcript = response.text.trim();
-          successfulModel = modelName;
-          break;
-        }
-      } catch (err: any) {
-        lastError = err;
-        console.warn(`[BriefingController] Falha na transcrição com ${modelName}:`, err?.message || err);
-        await new Promise((resolve) => setTimeout(resolve, 300));
-      }
-    }
-
-    if (!transcript) {
+          },
+          {
+            text: 'Transcreva este áudio em português do Brasil com fidelidade, clareza e pontuação natural. Remova apenas hesitações excessivas de fala, preservando todas as ideias, ofertas, nomes, números e objeções mencionadas pelo cliente. Retorne apenas a transcrição limpa, sem comentários adicionais e sem emojis.',
+          },
+        ],
+        temperature: 0.2,
+        timeoutMs: 35_000,
+        operationLabel: 'briefing:transcribe-audio',
+      });
+      transcript = result.text.trim();
+      successfulModel = result.modelUsed;
+    } catch (err: any) {
       res.status(500).json({
         error: 'Falha na transcrição',
-        message: lastError?.message || 'Não foi possível transcrever o áudio agora. Tente novamente.',
+        message: err?.message || 'Não foi possível transcrever o áudio agora. Tente novamente.',
       });
       return;
     }

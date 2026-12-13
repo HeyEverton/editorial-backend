@@ -1,11 +1,11 @@
 import { Response } from 'express';
-import { GoogleGenAI } from '@google/genai';
 import { prisma } from '../lib/prisma.js';
 import { AuthRequest } from '../middleware/auth.middleware.js';
 import { generateUlid } from '../lib/ulid.js';
 import { cleanPlainText } from '../lib/validators.js';
 import { getEffectivePlanLimits } from '../lib/planLimits.js';
-import { getCandidateModels } from './ai.controller.js';
+import { invalidateClientVoiceCache } from './ai.controller.js';
+import { generateWithAI } from '../services/ai/ai.service.js';
 
 function sanitizeImageUrl(url?: unknown): string | null {
   if (!url || typeof url !== 'string') return null;
@@ -206,6 +206,7 @@ export async function updateClient(req: AuthRequest, res: Response): Promise<voi
       },
     });
 
+    invalidateClientVoiceCache(userId, id);
     res.json({ message: 'Cliente atualizado com sucesso', client });
   } catch (error) {
     console.error('[ClientController] Erro ao atualizar cliente:', error);
@@ -229,23 +230,12 @@ export async function deleteClient(req: AuthRequest, res: Response): Promise<voi
     }
 
     await prisma.clientBrandKit.delete({ where: { id } });
+    invalidateClientVoiceCache(userId, id);
     res.json({ message: 'Cliente removido do Cofre com sucesso' });
   } catch (error) {
     console.error('[ClientController] Erro ao excluir cliente:', error);
     res.status(500).json({ error: 'Erro interno ao excluir cliente' });
   }
-}
-
-function withTimeout<T>(promise: Promise<T>, ms: number, modelName: string): Promise<T> {
-  let timeoutId: NodeJS.Timeout | undefined;
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timeoutId = setTimeout(() => {
-      reject(new Error(`Timeout após ${ms / 1000}s no modelo ${modelName}`));
-    }, ms);
-  });
-  return Promise.race([promise, timeoutPromise]).finally(() => {
-    if (timeoutId) clearTimeout(timeoutId);
-  });
 }
 
 /**
@@ -290,13 +280,6 @@ export async function extractBrandVoiceDna(req: AuthRequest, res: Response): Pro
       return;
     }
 
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      res.status(500).json({ error: 'Chave API GEMINI_API_KEY não configurada no servidor.' });
-      return;
-    }
-
-    const ai = new GoogleGenAI({ apiKey });
     const prompt = `Analise as amostras reais de texto abaixo e extraia um guia objetivo de "DNA de Voz da Marca" em português do Brasil para orientar redatores e IA a escreverem exatamente como esta marca, sem "cheiro de IA".
 
 MARCA: ${existing.name}
@@ -315,40 +298,24 @@ ENTREGUE O DNA EM TEXTO LIMPO E ESTRUTURADO COM ESTES 5 BLOCOS (SEM EMOJIS E SEM
 
     let extractedDna = '';
     let successfulModel = '';
-    let lastError: any = null;
 
-    for (const modelName of getCandidateModels()) {
-      try {
-        const response = await withTimeout(
-          ai.models.generateContent({
-            model: modelName,
-            contents: prompt,
-            config: {
-              systemInstruction:
-                'Você é um Linguista e Diretor Editorial Sênior especializado em engenharia de voz de marca. Escreva em português do Brasil claro, preciso, acionável e SEM EMOJIS.',
-              temperature: 0.4,
-            },
-          }),
-          35_000,
-          modelName
-        );
-
-        if (response.text && response.text.trim()) {
-          extractedDna = response.text.trim().slice(0, 4000);
-          successfulModel = modelName;
-          break;
-        }
-      } catch (err: any) {
-        lastError = err;
-        console.warn(`[ClientController] Falha ao extrair DNA de Voz com ${modelName}:`, err?.message || err);
-        await new Promise((resolve) => setTimeout(resolve, 300));
-      }
-    }
-
-    if (!extractedDna) {
+    try {
+      const result = await generateWithAI({
+        profile: 'balanced',
+        prompt,
+        systemInstruction:
+          'Você é um Linguista e Diretor Editorial Sênior especializado em engenharia de voz de marca. Escreva em português do Brasil claro, preciso, acionável e SEM EMOJIS.',
+        temperature: 0.4,
+        maxOutputTokens: 1400,
+        timeoutMs: 30_000,
+        operationLabel: 'client:extract-voice-dna',
+      });
+      extractedDna = result.text.trim().slice(0, 4000);
+      successfulModel = result.modelUsed;
+    } catch (err: any) {
       res.status(500).json({
         error: 'Falha ao extrair DNA de Voz',
-        message: lastError?.message || 'Não foi possível extrair o DNA de Voz agora. Tente novamente.',
+        message: err?.message || 'Não foi possível extrair o DNA de Voz agora. Tente novamente.',
       });
       return;
     }
@@ -364,6 +331,7 @@ ENTREGUE O DNA EM TEXTO LIMPO E ESTRUTURADO COM ESTES 5 BLOCOS (SEM EMOJIS E SEM
         _count: { select: { projects: true } },
       },
     });
+    invalidateClientVoiceCache(req.user!.id, existing.id);
 
     res.json({
       message: 'DNA de Voz da Marca extraído e salvo com sucesso.',

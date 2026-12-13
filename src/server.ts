@@ -31,7 +31,12 @@ import {
     updateUserRoleAndPlan,
     getAnalytics
 } from './controllers/admin.controller.js';
-import { generateEditorialDocument, refineEditorialBlock } from './controllers/ai.controller.js';
+import {
+    generateEditorialDocument,
+    generateEditorialDocumentStream,
+    refineEditorialBlock,
+    refineEditorialBlockStream,
+} from './controllers/ai.controller.js';
 import {
     getClients,
     getClientById,
@@ -79,6 +84,17 @@ import {
     cancelUserSubscription,
     handleWebhook
 } from './controllers/payment.controller.js';
+import {
+    getTelescopeOverviewHandler,
+    getTelescopeEntriesHandler,
+    clearTelescopeHandler,
+    toggleTelescopeHandler,
+} from './controllers/telescope.controller.js';
+import {
+    installAxiosTelescope,
+    telescopeRequestMiddleware,
+} from './middleware/telescope.middleware.js';
+import { recordException } from './services/telescope.service.js';
 
 dotenv.config();
 
@@ -126,6 +142,10 @@ app.use(cors({
 }));
 
 app.use(express.json({ limit: '6mb' }));
+
+// Runa Telescope: observabilidade leve em memória (requests + HTTP externos)
+installAxiosTelescope();
+app.use(telescopeRequestMiddleware);
 
 // Rate Limiters para rotas sensíveis
 const authRateLimiter = rateLimit({
@@ -229,7 +249,9 @@ app.get('/api/seasonality', authenticateToken, (req: Request, res: Response) => 
 
 /* ── IA E GERAÇÃO DE CONTEÚDO ── */
 app.post('/api/ai/generate', aiRateLimiter, authenticateToken, checkPermission('create', 'ai'), checkPlanLimits('generate_ai'), generateEditorialDocument);
+app.post('/api/ai/generate/stream', aiRateLimiter, authenticateToken, checkPermission('create', 'ai'), checkPlanLimits('generate_ai'), generateEditorialDocumentStream);
 app.post('/api/ai/refine-block', aiRateLimiter, authenticateToken, checkPermission('create', 'ai'), refineEditorialBlock);
+app.post('/api/ai/refine-block/stream', aiRateLimiter, authenticateToken, checkPermission('create', 'ai'), refineEditorialBlockStream);
 
 /* ── COFRE DE CLIENTES (BRAND KITS PERSISTENTES + BRAND VOICE DNA) ── */
 app.get('/api/clients', authenticateToken, getClients);
@@ -295,6 +317,12 @@ app.put('/api/admin/users/:id/role-plan', authenticateToken, checkPermission('ed
 app.get('/api/admin/analytics', authenticateToken, checkPermission('list', 'analytics'), getAnalytics);
 app.get('/api/user/analytics', authenticateToken, getUserAnalytics);
 
+/* ── RUNA TELESCOPE (OBSERVABILIDADE ADMIN) ── */
+app.get('/api/admin/telescope/overview', authenticateToken, checkPermission('list', 'analytics'), getTelescopeOverviewHandler);
+app.get('/api/admin/telescope/entries', authenticateToken, checkPermission('list', 'analytics'), getTelescopeEntriesHandler);
+app.post('/api/admin/telescope/clear', authenticateToken, checkPermission('list', 'analytics'), clearTelescopeHandler);
+app.post('/api/admin/telescope/toggle', authenticateToken, checkPermission('list', 'analytics'), toggleTelescopeHandler);
+
 app.get('/api/protected', authenticateToken, (req: any, res) => {
     res.json({
         message: 'Você acessou uma rota protegida!',
@@ -304,6 +332,11 @@ app.get('/api/protected', authenticateToken, (req: any, res) => {
 
 app.use((err: any, req: Request, res: Response, next: NextFunction) => {
     console.error(err);
+    recordException(err, {
+        method: req.method,
+        path: req.originalUrl,
+        userId: (req as any).user?.id ? String((req as any).user.id) : undefined,
+    });
     const isProduction = process.env.NODE_ENV === 'production';
     res.status(err?.status || 500).json({
         error: 'Erro interno do servidor',

@@ -14,6 +14,20 @@ import { resolvePlanSlugAlias, getMaxClientsForPlanSlug } from '../lib/planCatal
 import { computeOverallApprovalStatus } from '../controllers/review.controller.js';
 import { normalizeBrPhone, buildWhatsAppLink } from '../services/whatsapp.service.js';
 import { getSeasonalOpportunities, BRAZILIAN_SEASONALITY } from '../lib/brazilianSeasonality.js';
+import { getCandidateModelsForProfile } from '../services/ai/ai.service.js';
+import {
+    isCircuitOpen,
+    recordFailure,
+    recordSuccess,
+    resetCircuitBreaker,
+} from '../services/ai/circuitBreaker.js';
+import {
+    clearTelescope,
+    getTelescopeEntries,
+    recordRequest,
+    sanitizePayload,
+    sanitizeUrl,
+} from '../services/telescope.service.js';
 
 // ─────────────────────────────────────────────────────────────
 // REGRESSION TEST: SEC-09 - Sanitização de Strings contra XSS
@@ -430,4 +444,66 @@ test('getSeasonalOpportunities cobre todos os 12 meses e prioriza datas específ
 
     // Sem filtros retorna catálogo completo ordenado
     assert.strictEqual(getSeasonalOpportunities().length, BRAZILIAN_SEASONALITY.length);
+});
+
+// ─────────────────────────────────────────────────────────────
+// AI ROUTER & CIRCUIT BREAKER TESTS
+// ─────────────────────────────────────────────────────────────
+test('AI Router seleciona perfis de modelos otimizados por complexidade', () => {
+    const fast = getCandidateModelsForProfile('fast');
+    const balanced = getCandidateModelsForProfile('balanced');
+    const strategic = getCandidateModelsForProfile('strategic');
+
+    assert.strictEqual(fast[0], 'gemini-3.5-flash-lite');
+    assert.strictEqual(balanced[0], 'gemini-3.5-flash-lite');
+    assert.strictEqual(strategic[0], 'gemini-3.8-flash');
+
+    const overridden = getCandidateModelsForProfile('fast', 'gemini-3.6-flash');
+    assert.strictEqual(overridden[0], 'gemini-3.6-flash');
+});
+
+test('Circuit Breaker abre imediatamente em 429 e fecha após sucesso', () => {
+    resetCircuitBreaker();
+    const key = 'gemini:gemini-3.8-flash';
+    const t0 = 1_000_000;
+
+    assert.strictEqual(isCircuitOpen(key, t0), false);
+    recordFailure(key, { status: 429, message: 'RESOURCE_EXHAUSTED' }, t0);
+    assert.strictEqual(isCircuitOpen(key, t0 + 1000), true);
+    assert.strictEqual(isCircuitOpen(key, t0 + 61_000), false);
+
+    recordSuccess(key);
+    assert.strictEqual(isCircuitOpen(key, t0 + 1000), false);
+
+    // 503 UNAVAILABLE (alta demanda) também deve abrir o circuito imediatamente
+    recordFailure(key, { status: 503, message: 'UNAVAILABLE: high demand' }, t0);
+    assert.strictEqual(isCircuitOpen(key, t0 + 1000), true);
+});
+
+// ─────────────────────────────────────────────────────────────
+// RUNA TELESCOPE TESTS
+// ─────────────────────────────────────────────────────────────
+test('Runa Telescope sanitiza segredos/PII e respeita ring-buffer em memória', () => {
+    clearTelescope();
+    const cleaned = sanitizePayload({
+        email: 'admin@useruna.com',
+        senha: 'super-secret-password',
+        apiKey: 'AIza123456',
+        audioBase64: 'A'.repeat(500),
+    }) as Record<string, unknown>;
+
+    assert.strictEqual(cleaned.email, 'admin@useruna.com');
+    assert.strictEqual(cleaned.senha, '[REDACTED]');
+    assert.strictEqual(cleaned.apiKey, '[REDACTED]');
+    assert.ok(String(cleaned.audioBase64).startsWith('[BASE64 '));
+
+    assert.strictEqual(
+        sanitizeUrl('https://api.example.com/v1?key=SECRET123&ok=1'),
+        'https://api.example.com/v1?key=REDACTED&ok=1'
+    );
+
+    recordRequest({ method: 'POST', path: '/api/ai/refine-block', statusCode: 200, durationMs: 540 });
+    const reqs = getTelescopeEntries('requests');
+    assert.strictEqual(reqs.length, 1);
+    clearTelescope();
 });
