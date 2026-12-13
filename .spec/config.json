@@ -1,0 +1,41 @@
+{
+  "projeto": "runa",
+  "nome": "Runa — Ateliê Editorial com IA",
+  "gerenciador": "pnpm",
+  "branchPrincipal": "main",
+  "apps": {
+    "api": {
+      "caminho": "c:/projetos/editorial-backend",
+      "tipo": "express-prisma-ts"
+    },
+    "web": {
+      "caminho": "c:/projetos/editorial-frontend",
+      "tipo": "react-vite-ts"
+    }
+  },
+  "seguranca": {
+    "escopoUsuario": "userId",
+    "autorizacao": "CASL (src/domains/auth/ability.ts + rbac.middleware.ts)",
+    "validacao": "src/shared/validators.ts"
+  },
+  "testes": {
+    "api": "npm test && npx tsc --noEmit",
+    "web": "npm test && npm run build"
+  },
+  "dominios": [
+    "auth",
+    "ai",
+    "projects",
+    "clients",
+    "briefings",
+    "review",
+    "proposals",
+    "production",
+    "payments",
+    "admin",
+    "observability",
+    "integrations",
+    "marketing",
+    "settings"
+  ]
+}

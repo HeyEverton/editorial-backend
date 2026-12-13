@@ -5,9 +5,9 @@ import rateLimit from 'express-rate-limit';
 import dotenv from 'dotenv';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { register, login, verifyToken, updateProfile, getUserAnalytics, resetPassword, forgotPassword, sendWhatsAppManual } from './controllers/auth.controller.js';
-import { authenticateToken, optionalAuthenticateToken } from './middleware/auth.middleware.js';
-import { checkPermission, checkPlanLimits } from './middleware/rbac.middleware.js';
+import { register, login, verifyToken, updateProfile, getUserAnalytics, resetPassword, forgotPassword, sendWhatsAppManual } from './domains/auth/auth.controller.js';
+import { authenticateToken, optionalAuthenticateToken } from './domains/auth/auth.middleware.js';
+import { checkPermission, checkPlanLimits } from './domains/auth/rbac.middleware.js';
 import {
     createProject,
     getProjects,
@@ -15,7 +15,7 @@ import {
     updateProject,
     deleteProject,
     getDashboardStats
-} from './controllers/project.controller.js';
+} from './domains/projects/project.controller.js';
 import {
     getRoles,
     createRole,
@@ -30,13 +30,13 @@ import {
     getAdminUserById,
     updateUserRoleAndPlan,
     getAnalytics
-} from './controllers/admin.controller.js';
+} from './domains/admin/admin.controller.js';
 import {
     generateEditorialDocument,
     generateEditorialDocumentStream,
     refineEditorialBlock,
     refineEditorialBlockStream,
-} from './controllers/ai.controller.js';
+} from './domains/ai/ai.controller.js';
 import {
     getClients,
     getClientById,
@@ -45,13 +45,13 @@ import {
     deleteClient,
     extractBrandVoiceDna,
     getClientPreviousThemes
-} from './controllers/client.controller.js';
+} from './domains/clients/client.controller.js';
 import {
     toggleProjectShare,
     getProjectApprovals,
     getPublicReview,
     submitPublicSessionFeedback
-} from './controllers/review.controller.js';
+} from './domains/projects/review.controller.js';
 import {
     listBriefings,
     createBriefingLink,
@@ -60,22 +60,22 @@ import {
     getPublicBriefing,
     transcribePublicBriefingAudio,
     submitPublicBriefing
-} from './controllers/briefing.controller.js';
+} from './domains/briefings/briefing.controller.js';
 import {
     configureProjectProposal,
     convertProposalToClient,
     getPublicProposal,
     pingPublicProposalView,
     acceptPublicProposal
-} from './controllers/proposal.controller.js';
+} from './domains/projects/proposal.controller.js';
 import {
     configureProjectProduction,
     getPublicProduction,
     updatePublicProductionStatus
-} from './controllers/production.controller.js';
-import { getSeasonalOpportunities } from './lib/brazilianSeasonality.js';
-import { ensurePlanCatalogSynced } from './lib/planCatalog.js';
-import { ensureRunaSchema } from './lib/ensureSchema.js';
+} from './domains/projects/production.controller.js';
+import { getSeasonalOpportunities } from './domains/integrations/brazilianSeasonality.js';
+import { ensurePlanCatalogSynced } from './domains/payments/planCatalog.js';
+import { ensureRunaSchema } from './shared/ensureSchema.js';
 import {
     createAsaasCustomer,
     subscribePlan,
@@ -83,18 +83,18 @@ import {
     getPaymentStatus,
     cancelUserSubscription,
     handleWebhook
-} from './controllers/payment.controller.js';
+} from './domains/payments/payment.controller.js';
 import {
     getTelescopeOverviewHandler,
     getTelescopeEntriesHandler,
     clearTelescopeHandler,
     toggleTelescopeHandler,
-} from './controllers/telescope.controller.js';
+} from './domains/observability/telescope.controller.js';
 import {
     installAxiosTelescope,
     telescopeRequestMiddleware,
-} from './middleware/telescope.middleware.js';
-import { recordException } from './services/telescope.service.js';
+} from './domains/observability/telescope.middleware.js';
+import { recordException } from './domains/observability/telescope.service.js';
 
 dotenv.config();
 

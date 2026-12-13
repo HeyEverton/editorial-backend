@@ -4,9 +4,9 @@
  */
 import dotenv from 'dotenv';
 import { Type } from '@google/genai';
-import { generateWithAI } from '../src/services/ai/ai.service.js';
-import { resetCircuitBreaker } from '../src/services/ai/circuitBreaker.js';
-import { AIThinkingEffort } from '../src/services/ai/types.js';
+import { generateWithAI } from '../src/domains/ai/ai.service.js';
+import { resetCircuitBreaker } from '../src/domains/ai/circuitBreaker.js';
+import { AIThinkingEffort } from '../src/domains/ai/ai.types.js';
 
 dotenv.config();
 

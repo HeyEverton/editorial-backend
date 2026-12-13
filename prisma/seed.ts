@@ -1,8 +1,8 @@
 import { PrismaClient } from '@prisma/client';
 import bcrypt from 'bcrypt';
 import crypto from 'crypto';
-import { generateUlid } from '../src/lib/ulid.js';
-import { OFFICIAL_PLANS } from '../src/lib/planCatalog.js';
+import { generateUlid } from '../src/shared/ulid.js';
+import { OFFICIAL_PLANS } from '../src/domains/payments/planCatalog.js';
 
 const prisma = new PrismaClient();
 

@@ -1,33 +1,33 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import jwt from 'jsonwebtoken';
-import { sanitizeString, cleanPlainText, validateEmail } from '../lib/validators.js';
+import { sanitizeString, cleanPlainText, validateEmail } from '../shared/validators.js';
 import {
     needsMonthlyReset,
     getEffectivePlanLimits,
     applyBrandingRules,
     parsePlanMetadataFromDescription,
     FREE_TASTING_LIMITS,
-} from '../lib/planLimits.js';
-import { CANDIDATE_MODELS, MAX_RAW_TEXT_LENGTH } from '../controllers/ai.controller.js';
-import { resolvePlanSlugAlias, getMaxClientsForPlanSlug } from '../lib/planCatalog.js';
-import { computeOverallApprovalStatus } from '../controllers/review.controller.js';
-import { normalizeBrPhone, buildWhatsAppLink } from '../services/whatsapp.service.js';
-import { getSeasonalOpportunities, BRAZILIAN_SEASONALITY } from '../lib/brazilianSeasonality.js';
-import { getCandidateModelsForProfile } from '../services/ai/ai.service.js';
+} from '../domains/payments/planLimits.js';
+import { CANDIDATE_MODELS, MAX_RAW_TEXT_LENGTH } from '../domains/ai/ai.controller.js';
+import { resolvePlanSlugAlias, getMaxClientsForPlanSlug } from '../domains/payments/planCatalog.js';
+import { computeOverallApprovalStatus } from '../domains/projects/review.controller.js';
+import { normalizeBrPhone, buildWhatsAppLink } from '../domains/integrations/whatsapp.service.js';
+import { getSeasonalOpportunities, BRAZILIAN_SEASONALITY } from '../domains/integrations/brazilianSeasonality.js';
+import { getCandidateModelsForProfile } from '../domains/ai/ai.service.js';
 import {
     isCircuitOpen,
     recordFailure,
     recordSuccess,
     resetCircuitBreaker,
-} from '../services/ai/circuitBreaker.js';
+} from '../domains/ai/circuitBreaker.js';
 import {
     clearTelescope,
     getTelescopeEntries,
     recordRequest,
     sanitizePayload,
     sanitizeUrl,
-} from '../services/telescope.service.js';
+} from '../domains/observability/telescope.service.js';
 
 // ─────────────────────────────────────────────────────────────
 // REGRESSION TEST: SEC-09 - Sanitização de Strings contra XSS
