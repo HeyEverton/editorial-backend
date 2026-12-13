@@ -16,32 +16,28 @@ import {
   AIUsageMetrics,
 } from './types.js';
 
-// Lista oficial de modelos Gemini (exportada também via ai.controller.ts para compatibilidade)
+// Lista oficial de modelos Gemini 3 válidos (mais rápido e confiável primeiro)
 export const CANDIDATE_MODELS = [
+  'gemini-3.5-flash-lite',
   'gemini-3.8-flash',
   'gemini-3.6-flash',
-  'gemini-3.5-flash-lite',
-  'gemini-2.5-flash',
 ] as const;
 
 export const FAST_CANDIDATE_MODELS = [
   'gemini-3.5-flash-lite',
-  'gemini-3.6-flash',
-  'gemini-2.5-flash',
   'gemini-3.8-flash',
+  'gemini-3.6-flash',
 ] as const;
 
 export const BALANCED_CANDIDATE_MODELS = [
   'gemini-3.5-flash-lite',
   'gemini-3.8-flash',
-  'gemini-2.5-flash',
   'gemini-3.6-flash',
 ] as const;
 
 export const STRATEGIC_CANDIDATE_MODELS = [
-  'gemini-3.8-flash',
   'gemini-3.5-flash-lite',
-  'gemini-2.5-flash',
+  'gemini-3.8-flash',
   'gemini-3.6-flash',
 ] as const;
 

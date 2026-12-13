@@ -441,6 +441,8 @@ export async function generateEditorialDocumentStream(req: Request, res: Respons
 
         let lastStage = 'starting';
         let lastSessionCount = 0;
+        let lastCaptionCount = 0;
+        let lastStoryCount = 0;
 
         const result = await streamWithAI(
             {
@@ -454,11 +456,23 @@ export async function generateEditorialDocumentStream(req: Request, res: Respons
             },
             (_delta, accumulated) => {
                 if (lastStage === 'starting' && accumulated.includes('"title"')) {
+                    lastStage = 'title';
+                    writeSseEvent(res, 'progress', {
+                        stage: 'title',
+                        message: 'DEFININDO TÍTULO E TESE DE POSICIONAMENTO...',
+                        percent: 16,
+                    });
+                }
+
+                if (
+                    (lastStage === 'starting' || lastStage === 'title') &&
+                    accumulated.includes('"architecture"')
+                ) {
                     lastStage = 'architecture';
                     writeSseEvent(res, 'progress', {
                         stage: 'architecture',
-                        message: 'DEFININDO POSICIONAMENTO E ARQUITETURA...',
-                        percent: 22,
+                        message: 'ARQUITETANDO PILARES DE AUTORIDADE...',
+                        percent: 26,
                     });
                 }
 
@@ -467,11 +481,43 @@ export async function generateEditorialDocumentStream(req: Request, res: Respons
                 if (sessionCount > lastSessionCount) {
                     lastSessionCount = sessionCount;
                     lastStage = 'sessions';
-                    const percent = Math.min(88, 25 + sessionCount * 9);
+                    const percent = Math.min(84, 28 + sessionCount * 8);
+                    const sessionLabel = String(sessionCount).padStart(2, '0');
+                    const sessionPhrases = [
+                        `CRIANDO SESSÃO ${sessionLabel} · GANCHO E DIREÇÃO...`,
+                        `DESENVOLVENDO SESSÃO ${sessionLabel} · ESTRATÉGIA EDITORIAL...`,
+                        `LAPIDANDO SESSÃO ${sessionLabel} · ROTEIRO E COPY...`,
+                    ];
                     writeSseEvent(res, 'progress', {
                         stage: 'sessions',
                         sessionCount,
-                        message: `ESCREVENDO SESSÃO ${String(sessionCount).padStart(2, '0')}...`,
+                        message: sessionPhrases[(sessionCount - 1) % sessionPhrases.length],
+                        percent,
+                    });
+                }
+
+                const captionMatches = accumulated.match(/"caption"\s*:/g);
+                const captionCount = captionMatches ? captionMatches.length : 0;
+                if (captionCount > lastCaptionCount && sessionCount > 0) {
+                    lastCaptionCount = captionCount;
+                    const percent = Math.min(87, 31 + captionCount * 8);
+                    writeSseEvent(res, 'progress', {
+                        stage: 'captions',
+                        sessionCount,
+                        message: `ESCREVENDO LEGENDA PERSUASIVA · SESSÃO ${String(captionCount).padStart(2, '0')}...`,
+                        percent,
+                    });
+                }
+
+                const storyMatches = accumulated.match(/"storySuggestions"\s*:/g);
+                const storyCount = storyMatches ? storyMatches.length : 0;
+                if (storyCount > lastStoryCount && sessionCount > 0) {
+                    lastStoryCount = storyCount;
+                    const percent = Math.min(90, 33 + storyCount * 8);
+                    writeSseEvent(res, 'progress', {
+                        stage: 'stories',
+                        sessionCount,
+                        message: `PLANEJANDO SEQUÊNCIA DE STORIES · SESSÃO ${String(storyCount).padStart(2, '0')}...`,
                         percent,
                     });
                 }
@@ -480,8 +526,8 @@ export async function generateEditorialDocumentStream(req: Request, res: Respons
                     lastStage = 'finalizing';
                     writeSseEvent(res, 'progress', {
                         stage: 'finalizing',
-                        message: 'POLINDO VEREDITO EDITORIAL...',
-                        percent: 94,
+                        message: 'FINALIZANDO VEREDITO DO DIRETOR CRIATIVO...',
+                        percent: 95,
                     });
                 }
             }

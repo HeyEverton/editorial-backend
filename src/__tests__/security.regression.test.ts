@@ -352,10 +352,9 @@ test('applyBrandingRules libera assinaturas/marca d agua no Elite, libera tudo n
 // ─────────────────────────────────────────────────────────────
 test('AI Controller deve usar apenas modelos Gemini oficiais válidos e limitar rawText a 15000 caracteres', () => {
     assert.deepStrictEqual([...CANDIDATE_MODELS], [
+        'gemini-3.5-flash-lite',
         'gemini-3.8-flash',
         'gemini-3.6-flash',
-        'gemini-3.5-flash-lite',
-        'gemini-2.5-flash',
     ]);
     assert.strictEqual(MAX_RAW_TEXT_LENGTH, 15000);
 });
@@ -456,7 +455,7 @@ test('AI Router seleciona perfis de modelos otimizados por complexidade', () => 
 
     assert.strictEqual(fast[0], 'gemini-3.5-flash-lite');
     assert.strictEqual(balanced[0], 'gemini-3.5-flash-lite');
-    assert.strictEqual(strategic[0], 'gemini-3.8-flash');
+    assert.strictEqual(strategic[0], 'gemini-3.5-flash-lite');
 
     const overridden = getCandidateModelsForProfile('fast', 'gemini-3.6-flash');
     assert.strictEqual(overridden[0], 'gemini-3.6-flash');
