@@ -247,4 +247,17 @@ export async function ensureRunaSchema(): Promise<void> {
       }
     }
   }
+
+  // 6. Criar tabela TelescopeEntry (Persistência do Runa Telescope entre deploys)
+  await prisma.$executeRawUnsafe(`
+    CREATE TABLE IF NOT EXISTS \`TelescopeEntry\` (
+      \`id\` VARCHAR(64) NOT NULL,
+      \`type\` VARCHAR(32) NOT NULL,
+      \`payload\` JSON NOT NULL,
+      \`createdAt\` DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+      PRIMARY KEY (\`id\`),
+      INDEX \`TelescopeEntry_type_createdAt_idx\` (\`type\`, \`createdAt\`),
+      INDEX \`TelescopeEntry_createdAt_idx\` (\`createdAt\`)
+    ) DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+  `);
 }

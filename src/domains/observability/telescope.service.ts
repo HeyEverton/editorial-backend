@@ -69,12 +69,146 @@ export interface TelescopeExceptionEntry {
 }
 
 const LIMITS: Record<TelescopeEntryType, number> = {
-  requests: 250,
+  requests: 500,
   ai: 150,
   http: 150,
   queries: 200,
   exceptions: 100,
 };
+
+const RETENTION_DAYS = 7;
+const FLUSH_INTERVAL_MS = 1500;
+const FLUSH_BATCH_SIZE = 25;
+const MAX_PENDING_WRITES = 500;
+
+interface TelescopeDbAdapter {
+  telescopeEntry: {
+    createMany: (args: any) => Promise<any>;
+    findMany: (args: any) => Promise<Array<{ id: string; type: string; payload: any; createdAt: Date }>>;
+    deleteMany: (args: any) => Promise<any>;
+  };
+}
+
+let dbAdapter: TelescopeDbAdapter | null = null;
+let flushTimer: ReturnType<typeof setTimeout> | null = null;
+let pruneTimer: ReturnType<typeof setInterval> | null = null;
+let isFlushing = false;
+
+const pendingWrites: Array<{
+  id: string;
+  type: TelescopeEntryType;
+  payload: Record<string, unknown>;
+  createdAt: Date;
+}> = [];
+
+function enqueuePersist(type: TelescopeEntryType, entry: { id: string; timestamp: string }): void {
+  if (!dbAdapter) return;
+  if (pendingWrites.length >= MAX_PENDING_WRITES) {
+    pendingWrites.shift();
+  }
+  pendingWrites.push({
+    id: entry.id,
+    type,
+    payload: entry as unknown as Record<string, unknown>,
+    createdAt: new Date(entry.timestamp),
+  });
+
+  if (pendingWrites.length >= FLUSH_BATCH_SIZE) {
+    void flushPendingWrites();
+    return;
+  }
+
+  if (!flushTimer) {
+    flushTimer = setTimeout(() => {
+      flushTimer = null;
+      void flushPendingWrites();
+    }, FLUSH_INTERVAL_MS);
+    flushTimer.unref?.();
+  }
+}
+
+async function flushPendingWrites(): Promise<void> {
+  if (!dbAdapter || isFlushing || pendingWrites.length === 0) return;
+  isFlushing = true;
+  const batch = pendingWrites.splice(0, 100);
+  try {
+    await dbAdapter.telescopeEntry.createMany({
+      data: batch,
+      skipDuplicates: true,
+    });
+  } catch (err: any) {
+    console.warn('[Telescope] Falha ao persistir lote no MySQL:', err?.message || err);
+  } finally {
+    isFlushing = false;
+    if (pendingWrites.length > 0 && !flushTimer) {
+      flushTimer = setTimeout(() => {
+        flushTimer = null;
+        void flushPendingWrites();
+      }, FLUSH_INTERVAL_MS);
+      flushTimer.unref?.();
+    }
+  }
+}
+
+async function pruneOldEntries(): Promise<void> {
+  if (!dbAdapter) return;
+  const cutoff = new Date(Date.now() - RETENTION_DAYS * 24 * 60 * 60 * 1000);
+  try {
+    await dbAdapter.telescopeEntry.deleteMany({
+      where: { createdAt: { lt: cutoff } },
+    });
+  } catch (err: any) {
+    console.warn('[Telescope] Falha na limpeza de retenção no MySQL:', err?.message || err);
+  }
+}
+
+/**
+ * Ativa persistência em MySQL para o Runa Telescope, hidrata o ring-buffer
+ * com os registros recentes salvos antes do último deploy e agenda limpeza de 7 dias.
+ */
+export async function initTelescopePersistence(db: TelescopeDbAdapter): Promise<void> {
+  dbAdapter = db;
+
+  const types: TelescopeEntryType[] = ['requests', 'ai', 'http', 'queries', 'exceptions'];
+  try {
+    await Promise.all(
+      types.map(async (type) => {
+        const rows = await db.telescopeEntry.findMany({
+          where: { type },
+          orderBy: { createdAt: 'desc' },
+          take: LIMITS[type],
+        });
+
+        const existingIds = new Set(store[type].map((item: any) => item.id));
+        const hydrated = rows
+          .map((row) => row.payload)
+          .filter((item: any) => item && typeof item === 'object' && !existingIds.has(item.id));
+
+        if (hydrated.length > 0) {
+          (store[type] as any[]).push(...hydrated);
+          if (store[type].length > LIMITS[type]) {
+            store[type].length = LIMITS[type];
+          }
+        }
+      })
+    );
+
+    await pruneOldEntries();
+
+    if (!pruneTimer) {
+      pruneTimer = setInterval(() => {
+        void pruneOldEntries();
+      }, 6 * 60 * 60 * 1000);
+      pruneTimer.unref?.();
+    }
+
+    console.log(
+      `[TELESCOPE] Persistência MySQL ativa (hidratados: ${store.requests.length} requests, ${store.exceptions.length} exceptions, ${store.ai.length} ai).`
+    );
+  } catch (err: any) {
+    console.warn('[TELESCOPE] Aviso ao hidratar histórico do MySQL:', err?.message || err);
+  }
+}
 
 const SLOW_QUERY_THRESHOLD_MS = 100;
 
@@ -172,61 +306,53 @@ export function setTelescopeRecording(enabled: boolean): boolean {
 
 export function recordRequest(entry: Omit<TelescopeRequestEntry, 'id' | 'timestamp'>): void {
   if (!recordingEnabled) return;
-  pushBounded(
-    store.requests,
-    {
-      id: makeId(),
-      timestamp: new Date().toISOString(),
-      ...entry,
-      query: entry.query ? (sanitizePayload(entry.query) as Record<string, unknown>) : undefined,
-      body: entry.body !== undefined ? sanitizePayload(entry.body) : undefined,
-    },
-    LIMITS.requests
-  );
+  const fullEntry: TelescopeRequestEntry = {
+    id: makeId(),
+    timestamp: new Date().toISOString(),
+    ...entry,
+    query: entry.query ? (sanitizePayload(entry.query) as Record<string, unknown>) : undefined,
+    body: entry.body !== undefined ? sanitizePayload(entry.body) : undefined,
+  };
+  pushBounded(store.requests, fullEntry, LIMITS.requests);
+  enqueuePersist('requests', fullEntry);
 }
 
 export function recordAiCall(entry: Omit<TelescopeAiEntry, 'id' | 'timestamp'>): void {
   if (!recordingEnabled) return;
-  pushBounded(
-    store.ai,
-    {
-      id: makeId(),
-      timestamp: new Date().toISOString(),
-      ...entry,
-      error: entry.error ? String(entry.error).slice(0, 400) : undefined,
-    },
-    LIMITS.ai
-  );
+  const fullEntry: TelescopeAiEntry = {
+    id: makeId(),
+    timestamp: new Date().toISOString(),
+    ...entry,
+    error: entry.error ? String(entry.error).slice(0, 400) : undefined,
+  };
+  pushBounded(store.ai, fullEntry, LIMITS.ai);
+  enqueuePersist('ai', fullEntry);
 }
 
 export function recordHttpCall(entry: Omit<TelescopeHttpEntry, 'id' | 'timestamp'>): void {
   if (!recordingEnabled) return;
-  pushBounded(
-    store.http,
-    {
-      id: makeId(),
-      timestamp: new Date().toISOString(),
-      ...entry,
-      url: sanitizeUrl(entry.url),
-      error: entry.error ? String(entry.error).slice(0, 400) : undefined,
-    },
-    LIMITS.http
-  );
+  const fullEntry: TelescopeHttpEntry = {
+    id: makeId(),
+    timestamp: new Date().toISOString(),
+    ...entry,
+    url: sanitizeUrl(entry.url),
+    error: entry.error ? String(entry.error).slice(0, 400) : undefined,
+  };
+  pushBounded(store.http, fullEntry, LIMITS.http);
+  enqueuePersist('http', fullEntry);
 }
 
 export function recordQuery(entry: Omit<TelescopeQueryEntry, 'id' | 'timestamp' | 'slow'>): void {
   if (!recordingEnabled) return;
-  pushBounded(
-    store.queries,
-    {
-      id: makeId(),
-      timestamp: new Date().toISOString(),
-      ...entry,
-      slow: entry.durationMs >= SLOW_QUERY_THRESHOLD_MS,
-      error: entry.error ? String(entry.error).slice(0, 400) : undefined,
-    },
-    LIMITS.queries
-  );
+  const fullEntry: TelescopeQueryEntry = {
+    id: makeId(),
+    timestamp: new Date().toISOString(),
+    ...entry,
+    slow: entry.durationMs >= SLOW_QUERY_THRESHOLD_MS,
+    error: entry.error ? String(entry.error).slice(0, 400) : undefined,
+  };
+  pushBounded(store.queries, fullEntry, LIMITS.queries);
+  enqueuePersist('queries', fullEntry);
 }
 
 export function recordException(
@@ -235,20 +361,18 @@ export function recordException(
 ): void {
   if (!recordingEnabled) return;
   const errorObj = err instanceof Error ? err : new Error(String(err));
-  pushBounded(
-    store.exceptions,
-    {
-      id: makeId(),
-      timestamp: new Date().toISOString(),
-      name: errorObj.name || 'Error',
-      message: (errorObj.message || 'Erro desconhecido').slice(0, 500),
-      stack: errorObj.stack ? errorObj.stack.slice(0, 2200) : undefined,
-      method: context?.method,
-      path: context?.path,
-      userId: context?.userId,
-    },
-    LIMITS.exceptions
-  );
+  const fullEntry: TelescopeExceptionEntry = {
+    id: makeId(),
+    timestamp: new Date().toISOString(),
+    name: errorObj.name || 'Error',
+    message: (errorObj.message || 'Erro desconhecido').slice(0, 500),
+    stack: errorObj.stack ? errorObj.stack.slice(0, 2200) : undefined,
+    method: context?.method,
+    path: context?.path,
+    userId: context?.userId,
+  };
+  pushBounded(store.exceptions, fullEntry, LIMITS.exceptions);
+  enqueuePersist('exceptions', fullEntry);
 }
 
 export function getTelescopeEntries(
@@ -281,6 +405,14 @@ export function getTelescopeEntries(
 export function clearTelescope(type?: TelescopeEntryType): void {
   if (type && store[type]) {
     store[type].length = 0;
+    for (let i = pendingWrites.length - 1; i >= 0; i--) {
+      if (pendingWrites[i].type === type) pendingWrites.splice(i, 1);
+    }
+    if (dbAdapter) {
+      void dbAdapter.telescopeEntry
+        .deleteMany({ where: { type } })
+        .catch((err: any) => console.warn('[Telescope] Erro ao limpar tabela:', err?.message || err));
+    }
     return;
   }
   store.requests.length = 0;
@@ -288,6 +420,12 @@ export function clearTelescope(type?: TelescopeEntryType): void {
   store.http.length = 0;
   store.queries.length = 0;
   store.exceptions.length = 0;
+  pendingWrites.length = 0;
+  if (dbAdapter) {
+    void dbAdapter.telescopeEntry
+      .deleteMany({})
+      .catch((err: any) => console.warn('[Telescope] Erro ao limpar tabela:', err?.message || err));
+  }
 }
 
 export function getTelescopeOverview() {

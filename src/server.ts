@@ -78,6 +78,7 @@ import {
 import { getSeasonalOpportunities } from './domains/integrations/brazilianSeasonality.js';
 import { ensurePlanCatalogSynced } from './domains/payments/planCatalog.js';
 import { ensureRunaSchema } from './shared/ensureSchema.js';
+import { prisma } from './shared/prisma.js';
 import {
     createAsaasCustomer,
     subscribePlan,
@@ -96,7 +97,7 @@ import {
     installAxiosTelescope,
     telescopeRequestMiddleware,
 } from './domains/observability/telescope.middleware.js';
-import { recordException } from './domains/observability/telescope.service.js';
+import { initTelescopePersistence, recordException } from './domains/observability/telescope.service.js';
 
 dotenv.config();
 
@@ -388,8 +389,9 @@ if (isDirectExecution && process.env.NODE_ENV !== 'test') {
     ensureRunaSchema()
         .then(() => {
             console.log('[SCHEMA] Tabelas e colunas do RUNA verificadas com segurança (modo aditivo).');
-            return ensurePlanCatalogSynced();
+            return initTelescopePersistence(prisma);
         })
+        .then(() => ensurePlanCatalogSynced())
         .then(() => console.log('[PLANS] Catálogo oficial de planos sincronizado.'))
         .catch((err) => console.error('[BOOT] Aviso durante sincronização de schema/planos:', err?.message || err))
         .finally(() => {

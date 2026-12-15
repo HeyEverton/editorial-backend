@@ -7,6 +7,9 @@ function createPrismaClient() {
     query: {
       $allModels: {
         async $allOperations({ model, operation, args, query }) {
+          if (model === 'TelescopeEntry') {
+            return query(args);
+          }
           const start = process.hrtime.bigint();
           try {
             const result = await query(args);
