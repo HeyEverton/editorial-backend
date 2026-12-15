@@ -79,7 +79,7 @@ const LIMITS: Record<TelescopeEntryType, number> = {
 const SLOW_QUERY_THRESHOLD_MS = 100;
 
 const SENSITIVE_KEY_PATTERN =
-  /(password|senha|token|secret|authorization|apikey|api_key|cpf|creditcard|cvv|cardnumber|cookie)/i;
+  /(password|senha|token|secret|authorization|apikey|api_key|cpf|creditcard|cvv|ccv|cardnumber|cookie)/i;
 
 let recordingEnabled = true;
 

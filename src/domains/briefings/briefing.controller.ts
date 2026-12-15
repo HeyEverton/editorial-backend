@@ -166,6 +166,14 @@ export async function markBriefingConverted(req: AuthRequest, res: Response): Pr
       return;
     }
 
+    if (existing.status === 'SUBMITTED' || existing.status === 'CONVERTED') {
+      res.status(409).json({
+        error: 'Briefing já enviado',
+        message: 'Este briefing já foi respondido anteriormente.',
+      });
+      return;
+    }
+
     let syncedClient: any = null;
     if (syncClient && existing.clientId && existing.responses && typeof existing.responses === 'object') {
       const r = existing.responses as Record<string, unknown>;
@@ -251,6 +259,14 @@ export async function deleteBriefing(req: AuthRequest, res: Response): Promise<v
     const existing = await prisma.clientBriefing.findFirst({ where: { id, userId } });
     if (!existing) {
       res.status(404).json({ error: 'Briefing não encontrado.' });
+      return;
+    }
+
+    if (existing.status === 'SUBMITTED' || existing.status === 'CONVERTED') {
+      res.status(409).json({
+        error: 'Briefing já enviado',
+        message: 'Este briefing já foi respondido anteriormente.',
+      });
       return;
     }
 
@@ -356,11 +372,19 @@ export async function transcribePublicBriefingAudio(req: Request, res: Response)
 
     const briefing = await prisma.clientBriefing.findUnique({
       where: { token },
-      select: { id: true },
+      select: { id: true, status: true },
     });
 
     if (!briefing) {
       res.status(404).json({ error: 'Briefing não encontrado.' });
+      return;
+    }
+
+    if (briefing.status === 'SUBMITTED' || briefing.status === 'CONVERTED') {
+      res.status(409).json({
+        error: 'Briefing já finalizado',
+        message: 'Este briefing já foi enviado e não aceita novas transcrições.',
+      });
       return;
     }
 
@@ -419,9 +443,13 @@ export async function transcribePublicBriefingAudio(req: Request, res: Response)
       transcript = result.text.trim();
       successfulModel = result.modelUsed;
     } catch (err: any) {
+      console.error('[BriefingController] Erro Gemini na transcrição:', err);
       res.status(500).json({
         error: 'Falha na transcrição',
-        message: err?.message || 'Não foi possível transcrever o áudio agora. Tente novamente.',
+        message:
+          process.env.NODE_ENV === 'production'
+            ? 'Não foi possível transcrever o áudio agora. Tente novamente.'
+            : (err?.message || 'Não foi possível transcrever o áudio agora. Tente novamente.'),
       });
       return;
     }
@@ -459,6 +487,14 @@ export async function submitPublicBriefing(req: Request, res: Response): Promise
 
     if (!existing) {
       res.status(404).json({ error: 'Briefing não encontrado.' });
+      return;
+    }
+
+    if (existing.status === 'SUBMITTED' || existing.status === 'CONVERTED') {
+      res.status(409).json({
+        error: 'Briefing já enviado',
+        message: 'Este briefing já foi respondido anteriormente.',
+      });
       return;
     }
 

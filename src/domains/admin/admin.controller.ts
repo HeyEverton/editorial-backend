@@ -123,12 +123,26 @@ export async function createRole(req: Request, res: Response) {
 
 export async function updateRole(req: Request, res: Response) {
   try {
+    if (!isAdminUser((req as any).userFull)) {
+      return res.status(403).json({
+        error: 'Acesso restrito',
+        message: 'Apenas administradores do sistema podem alterar perfis de acesso.',
+      });
+    }
+
     const id = req.params.id as string;
     const { name, description, permissions } = req.body;
 
     const existing = await prisma.role.findUnique({ where: { id } });
     if (!existing) {
       return res.status(404).json({ error: 'Perfil não encontrado.' });
+    }
+
+    if (existing.isSystem) {
+      return res.status(403).json({
+        error: 'Operação não permitida',
+        message: 'Perfis nativos do sistema não podem ser modificados.',
+      });
     }
 
     const updatedRole = await prisma.role.update({
@@ -453,7 +467,7 @@ export async function createAdminUser(req: Request, res: Response) {
       },
     });
 
-    const { passwordHash: _omit, ...safeUser } = created;
+    const { passwordHash: _omitPassword, whatsappApiKey: _omitWaKey, ...safeUser } = created;
     res.status(201).json({
       message: 'Usuário criado com sucesso.',
       user: safeUser,
@@ -466,26 +480,84 @@ export async function createAdminUser(req: Request, res: Response) {
 
 export async function updateUserRoleAndPlan(req: Request, res: Response) {
   try {
+    if (!isAdminUser((req as any).userFull)) {
+      return res.status(403).json({
+        error: 'Acesso restrito',
+        message: 'Apenas administradores do sistema podem alterar dados, cargos ou planos de usuários.',
+      });
+    }
+
     const id = req.params.id as string;
     const { name, email, phone, cpf, roleId, planId, tokens, billingCycle, subscriptionStatus } = req.body;
 
-    const user = await prisma.user.findUnique({ where: { id } });
+    const user = await prisma.user.findUnique({
+      where: { id },
+      include: { role: true },
+    });
     if (!user) {
       return res.status(404).json({ error: 'Usuário não encontrado.' });
+    }
+
+    const requesterIsSystemAdmin = Boolean((req as any).userFull?.role?.isSystem);
+    if (user.role?.isSystem && !requesterIsSystemAdmin) {
+      return res.status(403).json({
+        error: 'Operação não permitida',
+        message: 'Apenas um administrador de sistema pode editar outra conta nativa do sistema.',
+      });
+    }
+
+    if (roleId !== undefined && roleId !== user.roleId) {
+      const targetRole = await prisma.role.findUnique({ where: { id: String(roleId) } });
+      if (!targetRole) {
+        return res.status(400).json({ error: 'Cargo informado não encontrado.' });
+      }
+      if (targetRole.isSystem && !requesterIsSystemAdmin) {
+        return res.status(403).json({
+          error: 'Operação não permitida',
+          message: 'Apenas um administrador de sistema pode atribuir um cargo nativo do sistema.',
+        });
+      }
+    }
+
+    let normalizedEmail = user.email;
+    if (email !== undefined) {
+      normalizedEmail = String(email).trim().toLowerCase();
+      if (!validateEmail(normalizedEmail)) {
+        return res.status(400).json({ error: 'E-mail inválido.' });
+      }
+    }
+
+    let safeTokens = user.tokens;
+    if (tokens !== undefined) {
+      const parsedTokens = Number(tokens);
+      if (!Number.isFinite(parsedTokens) || parsedTokens < 0) {
+        return res.status(400).json({ error: 'Quantidade de tokens inválida.' });
+      }
+      safeTokens = Math.floor(parsedTokens);
+    }
+
+    const allowedStatuses = new Set(['ACTIVE', 'INACTIVE', 'OVERDUE', 'CANCELED', 'PENDING']);
+    let safeStatus = user.subscriptionStatus;
+    if (subscriptionStatus !== undefined) {
+      const normalizedStatus = String(subscriptionStatus).trim().toUpperCase();
+      if (!allowedStatuses.has(normalizedStatus)) {
+        return res.status(400).json({ error: 'Status de assinatura inválido.' });
+      }
+      safeStatus = normalizedStatus;
     }
 
     const updated = await prisma.user.update({
       where: { id },
       data: {
         name: name !== undefined ? name : user.name,
-        email: email !== undefined ? String(email).trim().toLowerCase() : user.email,
+        email: normalizedEmail,
         phone: phone !== undefined ? phone : user.phone,
         cpf: cpf !== undefined ? cpf : user.cpf,
         roleId: roleId !== undefined ? roleId : user.roleId,
         planId: planId !== undefined ? planId : user.planId,
-        subscriptionStatus: subscriptionStatus !== undefined ? subscriptionStatus : user.subscriptionStatus,
-        tokens: tokens !== undefined ? Number(tokens) : user.tokens,
-        billingCycle: billingCycle !== undefined ? billingCycle : user.billingCycle,
+        subscriptionStatus: safeStatus,
+        tokens: safeTokens,
+        billingCycle: billingCycle !== undefined ? (billingCycle === 'anual' ? 'anual' : 'mensal') : user.billingCycle,
       },
       include: {
         role: true,
@@ -493,10 +565,59 @@ export async function updateUserRoleAndPlan(req: Request, res: Response) {
       },
     });
 
-    res.json({ message: 'Dados do usuário atualizados com sucesso.', user: updated });
+    const { passwordHash: _omitPassword, whatsappApiKey: _omitWaKey, ...safeUpdated } = updated;
+    res.json({ message: 'Dados do usuário atualizados com sucesso.', user: safeUpdated });
   } catch (error) {
     console.error('[Admin updateUserRoleAndPlan Error]', error);
     res.status(500).json({ error: 'Erro interno ao atualizar usuário.' });
+  }
+}
+
+export async function deleteAdminUser(req: Request, res: Response) {
+  try {
+    if (!isAdminUser((req as any).userFull)) {
+      return res.status(403).json({
+        error: 'Acesso restrito',
+        message: 'Apenas administradores do sistema podem excluir usuários.',
+      });
+    }
+
+    const id = req.params.id as string;
+    const requesterId = (req as any).user?.id ? String((req as any).user.id) : '';
+
+    if (!id) {
+      return res.status(400).json({ error: 'ID do usuário inválido.' });
+    }
+
+    if (requesterId && requesterId === id) {
+      return res.status(400).json({
+        error: 'Operação não permitida',
+        message: 'Você não pode excluir a sua própria conta de administrador.',
+      });
+    }
+
+    const target = await prisma.user.findUnique({
+      where: { id },
+      include: { role: true },
+    });
+
+    if (!target) {
+      return res.status(404).json({ error: 'Usuário não encontrado.' });
+    }
+
+    if (target.role?.isSystem) {
+      return res.status(403).json({
+        error: 'Operação protegida',
+        message: 'Não é permitido excluir outra conta de administrador do sistema.',
+      });
+    }
+
+    await prisma.user.delete({ where: { id } });
+
+    res.json({ message: 'Usuário excluído com sucesso.' });
+  } catch (error) {
+    console.error('[Admin deleteAdminUser Error]', error);
+    res.status(500).json({ error: 'Erro interno ao excluir usuário.' });
   }
 }
 

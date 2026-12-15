@@ -4,6 +4,12 @@ import { recordHttpCall, recordRequest } from './telescope.service.js';
 
 const IGNORED_PATH_PREFIXES = ['/api/admin/telescope', '/health'];
 
+const PUBLIC_TOKEN_PATH_REGEX = /^(\/api\/public\/(?:review|briefing|proposal|production)\/)([^/?#]+)/i;
+
+function redactPublicPathToken(rawPath: string): string {
+  return rawPath.replace(PUBLIC_TOKEN_PATH_REGEX, '$1[REDACTED]');
+}
+
 /**
  * Middleware Express leve que captura método, rota, status, latência e usuário
  * para o painel Runa Telescope (ignorando rotas do próprio Telescope e /health).
@@ -29,7 +35,7 @@ export function telescopeRequestMiddleware(req: Request, res: Response, next: Ne
 
     recordRequest({
       method: req.method,
-      path: path.split('?')[0],
+      path: redactPublicPathToken(path.split('?')[0]),
       statusCode: res.statusCode,
       durationMs,
       userId: user?.id ? String(user.id) : undefined,

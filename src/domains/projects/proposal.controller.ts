@@ -26,7 +26,7 @@ function sanitizeImageUrl(url?: unknown): string | null {
   if (!trimmed) return null;
   if (
     /^https?:\/\//i.test(trimmed) ||
-    /^data:image\/(png|jpeg|jpg|webp|svg\+xml);base64,/i.test(trimmed)
+    /^data:image\/(png|jpeg|jpg|webp);base64,/i.test(trimmed)
   ) {
     return trimmed;
   }
@@ -428,11 +428,28 @@ export async function acceptPublicProposal(req: Request, res: Response): Promise
         userId: true,
         name: true,
         proposalEnabled: true,
+        proposalStatus: true,
+        proposalPackages: true,
       },
     });
 
     if (!project || !project.proposalEnabled) {
       res.status(404).json({ error: 'Proposta indisponível ou desativada.' });
+      return;
+    }
+
+    if (project.proposalStatus === 'ACCEPTED') {
+      res.status(409).json({ error: 'Esta proposta já foi aceita anteriormente.' });
+      return;
+    }
+
+    const configuredPackages = Array.isArray(project.proposalPackages)
+      ? (project.proposalPackages as Array<{ name?: string }>)
+          .map((p) => String(p?.name || '').trim())
+          .filter(Boolean)
+      : [];
+    if (configuredPackages.length > 0 && !configuredPackages.includes(cleanPackage)) {
+      res.status(400).json({ error: 'Pacote selecionado não corresponde aos pacotes disponíveis nesta proposta.' });
       return;
     }
 

@@ -30,6 +30,7 @@ import {
     getAdminUserById,
     createAdminUser,
     updateUserRoleAndPlan,
+    deleteAdminUser,
     getAnalytics
 } from './domains/admin/admin.controller.js';
 import {
@@ -123,9 +124,9 @@ const envOrigins = (process.env.FRONTEND_URL || '')
     .map((origin) => origin.trim().replace(/\/+$/, ''))
     .filter(Boolean);
 
+const isProductionEnv = process.env.NODE_ENV === 'production';
 const allowedOrigins = Array.from(new Set([
-    'http://localhost:5173',
-    'http://localhost:3000',
+    ...(isProductionEnv ? [] : ['http://localhost:5173', 'http://localhost:3000']),
     ...envOrigins,
 ]));
 
@@ -136,7 +137,7 @@ app.use(cors({
         if (allowedOrigins.includes(normalizedOrigin)) {
             callback(null, true);
         } else {
-            callback(new Error('Not allowed by CORS'));
+            callback(null, false);
         }
     },
     credentials: true
@@ -147,6 +148,42 @@ app.use(express.json({ limit: '6mb' }));
 // Runa Telescope: observabilidade leve em memória (requests + HTTP externos)
 installAxiosTelescope();
 app.use(telescopeRequestMiddleware);
+
+// Rate Limiter global para proteger contra bots, scraping e flood
+const globalApiRateLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 400,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+        error: 'Limite de requisições excedido',
+        message: 'Muitas requisições em pouco tempo. Aguarde alguns instantes e tente novamente.'
+    }
+});
+
+const publicReadRateLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 120,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+        error: 'Muitas requisições',
+        message: 'Aguarde alguns instantes antes de acessar este link novamente.'
+    }
+});
+
+const whatsappRateLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 30,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+        error: 'Limite de envios atingido',
+        message: 'Muitos disparos de WhatsApp em pouco tempo. Aguarde alguns minutos e tente novamente.'
+    }
+});
+
+app.use('/api', globalApiRateLimiter);
 
 // Rate Limiters para rotas sensíveis
 const authRateLimiter = rateLimit({
@@ -239,7 +276,7 @@ const publicBriefingAudioRateLimiter = rateLimit({
 });
 
 /* ── WHATSAPP AUTOMATION & RADAR SAZONAL BR ── */
-app.post('/api/whatsapp/send', authenticateToken, sendWhatsAppManual);
+app.post('/api/whatsapp/send', whatsappRateLimiter, authenticateToken, sendWhatsAppManual);
 app.get('/api/seasonality', authenticateToken, (req: Request, res: Response) => {
     const rawMonth = req.query.month !== undefined ? Number(req.query.month) : undefined;
     const month = rawMonth !== undefined && Number.isInteger(rawMonth) ? rawMonth : undefined;
@@ -260,7 +297,7 @@ app.get('/api/clients/:id', authenticateToken, getClientById);
 app.post('/api/clients', authenticateToken, createClient);
 app.put('/api/clients/:id', authenticateToken, updateClient);
 app.delete('/api/clients/:id', authenticateToken, deleteClient);
-app.post('/api/clients/:id/extract-voice', aiRateLimiter, authenticateToken, extractBrandVoiceDna);
+app.post('/api/clients/:id/extract-voice', aiRateLimiter, authenticateToken, checkPermission('create', 'ai'), checkPlanLimits('generate_ai'), extractBrandVoiceDna);
 app.get('/api/clients/:id/previous-themes', authenticateToken, getClientPreviousThemes);
 
 /* ── PORTAL DE BRIEFING INTELIGENTE (ONBOARDING & CHECK-IN MENSAL) ── */
@@ -269,7 +306,7 @@ app.post('/api/briefings', authenticateToken, createBriefingLink);
 app.post('/api/briefings/:id/convert', authenticateToken, markBriefingConverted);
 app.delete('/api/briefings/:id', authenticateToken, deleteBriefing);
 
-app.get('/api/public/briefing/:token', getPublicBriefing);
+app.get('/api/public/briefing/:token', publicReadRateLimiter, getPublicBriefing);
 app.post('/api/public/briefing/:token/transcribe', publicBriefingAudioRateLimiter, transcribePublicBriefingAudio);
 app.post('/api/public/briefing/:token/submit', publicFeedbackRateLimiter, submitPublicBriefing);
 
@@ -287,14 +324,14 @@ app.post('/api/projects/:id/proposal/convert-client', authenticateToken, checkPe
 app.post('/api/projects/:id/production', authenticateToken, checkPermission('edit', 'projects'), configureProjectProduction);
 
 /* ── PORTAIS PÚBLICOS (SEM LOGIN): APROVAÇÃO, PROPOSTA & MODO PRODUÇÃO ── */
-app.get('/api/public/review/:shareToken', getPublicReview);
+app.get('/api/public/review/:shareToken', publicReadRateLimiter, getPublicReview);
 app.post('/api/public/review/:shareToken/feedback', publicFeedbackRateLimiter, submitPublicSessionFeedback);
 
-app.get('/api/public/proposal/:token', getPublicProposal);
+app.get('/api/public/proposal/:token', publicReadRateLimiter, getPublicProposal);
 app.post('/api/public/proposal/:token/ping', publicFeedbackRateLimiter, pingPublicProposalView);
 app.post('/api/public/proposal/:token/accept', publicFeedbackRateLimiter, acceptPublicProposal);
 
-app.get('/api/public/production/:token', getPublicProduction);
+app.get('/api/public/production/:token', publicReadRateLimiter, getPublicProduction);
 app.post('/api/public/production/:token/session-status', publicFeedbackRateLimiter, updatePublicProductionStatus);
 
 /* ── ADMIN: CARGOS, PERMISSÕES, PLANOS, USUÁRIOS E ANALYTICS (RBAC) ── */
@@ -315,6 +352,7 @@ app.post('/api/admin/users', authenticateToken, checkPermission('create', 'users
 app.get('/api/admin/users/:id', authenticateToken, checkPermission('read', 'users'), getAdminUserById);
 app.put('/api/admin/users/:id', authenticateToken, checkPermission('edit', 'users'), updateUserRoleAndPlan);
 app.put('/api/admin/users/:id/role-plan', authenticateToken, checkPermission('edit', 'users'), updateUserRoleAndPlan);
+app.delete('/api/admin/users/:id', authenticateToken, checkPermission('delete', 'users'), deleteAdminUser);
 
 app.get('/api/admin/analytics', authenticateToken, checkPermission('list', 'analytics'), getAnalytics);
 app.get('/api/user/analytics', authenticateToken, getUserAnalytics);
@@ -324,13 +362,6 @@ app.get('/api/admin/telescope/overview', authenticateToken, checkPermission('lis
 app.get('/api/admin/telescope/entries', authenticateToken, checkPermission('list', 'analytics'), getTelescopeEntriesHandler);
 app.post('/api/admin/telescope/clear', authenticateToken, checkPermission('list', 'analytics'), clearTelescopeHandler);
 app.post('/api/admin/telescope/toggle', authenticateToken, checkPermission('list', 'analytics'), toggleTelescopeHandler);
-
-app.get('/api/protected', authenticateToken, (req: any, res) => {
-    res.json({
-        message: 'Você acessou uma rota protegida!',
-        user: req.user
-    });
-});
 
 app.use((err: any, req: Request, res: Response, next: NextFunction) => {
     console.error(err);

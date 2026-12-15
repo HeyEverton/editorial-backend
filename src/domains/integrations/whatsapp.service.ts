@@ -1,4 +1,5 @@
 import { prisma } from '../../shared/prisma.js';
+import { assertSafeExternalUrl } from '../../shared/ssrfGuard.js';
 
 export interface WhatsAppConfig {
   apiUrl?: string | null;
@@ -80,6 +81,17 @@ export async function sendWhatsAppMessage(
     };
   }
 
+  try {
+    await assertSafeExternalUrl(apiUrl);
+  } catch (ssrfErr: any) {
+    return {
+      sent: false,
+      provider: 'fallback_link',
+      link,
+      error: ssrfErr?.message || 'URL da Evolution API não permitida.',
+    };
+  }
+
   const endpoint = `${apiUrl.replace(/\/+$/, '')}/message/sendText/${encodeURIComponent(instance)}`;
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), 10_000);
@@ -95,6 +107,7 @@ export async function sendWhatsAppMessage(
         number: normalizedPhone,
         text: cleanText,
       }),
+      redirect: 'error',
       signal: controller.signal,
     });
 
@@ -107,20 +120,21 @@ export async function sendWhatsAppMessage(
     }
 
     const bodyText = await response.text().catch(() => '');
-    const errorMsg = `Evolution API retornou status ${response.status}${bodyText ? `: ${bodyText.slice(0, 200)}` : ''}`;
-    console.warn('[WhatsAppService] Falha no disparo:', errorMsg);
+    console.warn(
+      `[WhatsAppService] Falha no disparo: status ${response.status}${bodyText ? ` (${bodyText.slice(0, 200)})` : ''}`
+    );
 
     return {
       sent: false,
       provider: 'fallback_link',
       link,
-      error: errorMsg,
+      error: `Evolution API retornou status ${response.status}.`,
     };
   } catch (err: any) {
     const errorMsg = err?.name === 'AbortError'
       ? 'Timeout de 10s ao conectar na Evolution API.'
-      : (err?.message || 'Erro de rede ao conectar na Evolution API.');
-    console.warn('[WhatsAppService] Exceção no disparo:', errorMsg);
+      : 'Erro de rede ao conectar na Evolution API.';
+    console.warn('[WhatsAppService] Exceção no disparo:', err?.message || errorMsg);
 
     return {
       sent: false,

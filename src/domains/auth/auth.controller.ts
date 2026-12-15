@@ -6,6 +6,7 @@ import { cleanPlainText } from '../../shared/validators.js';
 import { ensureMonthlyGenerationReset, getEffectivePlanLimits } from '../payments/planLimits.js';
 import { emailService } from './email.service.js';
 import { sendWhatsAppMessage } from '../integrations/whatsapp.service.js';
+import { assertSafeExternalUrl } from '../../shared/ssrfGuard.js';
 import dotenv from 'dotenv';
 import { Request, Response } from 'express';
 import { AuthRequest, JWT_SECRET } from './auth.middleware.js';
@@ -274,11 +275,15 @@ export async function updateProfile(req: AuthRequest, res: Response) {
 
         if (whatsappApiUrl !== undefined) {
             const cleanUrl = String(whatsappApiUrl || '').trim().slice(0, 191);
-            if (cleanUrl && !/^https?:\/\//i.test(cleanUrl)) {
-                return res.status(400).json({
-                    error: 'URL da Evolution API inválida',
-                    message: 'A URL da Evolution API deve começar com http:// ou https://.'
-                });
+            if (cleanUrl) {
+                try {
+                    await assertSafeExternalUrl(cleanUrl);
+                } catch (ssrfErr: any) {
+                    return res.status(400).json({
+                        error: 'URL da Evolution API inválida',
+                        message: ssrfErr?.message || 'A URL da Evolution API não é permitida.'
+                    });
+                }
             }
             updateData.whatsappApiUrl = cleanUrl || null;
         }
@@ -481,9 +486,10 @@ export async function forgotPassword(req: Request, res: Response) {
             return res.json({ message: genericMessage });
         }
 
+        const resetSecret = `${JWT_SECRET}:${user.passwordHash}`;
         const resetToken = jwt.sign(
             { id: user.id, email: user.email, purpose: 'password_reset' },
-            JWT_SECRET,
+            resetSecret,
             { expiresIn: '15m' }
         );
 
@@ -495,13 +501,12 @@ export async function forgotPassword(req: Request, res: Response) {
 
         await emailService.sendPasswordResetEmail(user.email, resetLink, resetToken);
 
-        if (process.env.NODE_ENV !== 'production') {
-            console.log(`[AUTH] Token de redefinição emitido para ${user.email}: ${resetToken}`);
+        if (process.env.NODE_ENV === 'development') {
+            console.log(`[AUTH] Link de redefinição emitido para ${user.email} (ambiente development).`);
         }
 
         return res.json({
-            message: genericMessage,
-            ...(process.env.NODE_ENV !== 'production' ? { resetToken } : {})
+            message: genericMessage
         });
     } catch (error: any) {
         console.error('[forgotPassword Error]', error);
@@ -522,6 +527,7 @@ export async function resetPassword(req: Request, res: Response) {
         }
 
         let targetUserId: string | null = null;
+        let resolvedUser: any = null;
 
         // 1. Caso 1: Chamada autenticada com sessão ativa (ex: definição de senha após checkout)
         const authHeader = req.headers['authorization'];
@@ -529,7 +535,11 @@ export async function resetPassword(req: Request, res: Response) {
         if (sessionToken) {
             try {
                 const sessionDecoded: any = jwt.verify(sessionToken, JWT_SECRET);
-                if (sessionDecoded && sessionDecoded.id) {
+                if (
+                    sessionDecoded &&
+                    typeof sessionDecoded.id === 'string' &&
+                    (!sessionDecoded.purpose || sessionDecoded.purpose === 'access')
+                ) {
                     targetUserId = sessionDecoded.id;
                 }
             } catch (err) {
@@ -537,12 +547,22 @@ export async function resetPassword(req: Request, res: Response) {
             }
         }
 
-        // 2. Caso 2: Chamada via token de redefinição temporário (forgot-password)
-        if (!targetUserId && resetToken) {
+        // 2. Caso 2: Chamada via token de redefinição temporário de uso único (forgot-password)
+        if (!targetUserId && resetToken && typeof resetToken === 'string') {
             try {
-                const resetDecoded: any = jwt.verify(resetToken, JWT_SECRET);
-                if (resetDecoded && resetDecoded.purpose === 'password_reset' && resetDecoded.id) {
-                    targetUserId = resetDecoded.id;
+                const unverified: any = jwt.decode(resetToken);
+                if (!unverified || typeof unverified.id !== 'string' || unverified.purpose !== 'password_reset') {
+                    return res.status(400).json({ error: 'Token de redefinição inválido ou com finalidade incorreta.' });
+                }
+                const candidateUser = await prisma.user.findUnique({ where: { id: unverified.id } });
+                if (!candidateUser) {
+                    return res.status(400).json({ error: 'Token de redefinição expirado ou inválido.' });
+                }
+                const resetSecret = `${JWT_SECRET}:${candidateUser.passwordHash}`;
+                const resetDecoded: any = jwt.verify(resetToken, resetSecret);
+                if (resetDecoded && resetDecoded.purpose === 'password_reset' && resetDecoded.id === candidateUser.id) {
+                    targetUserId = candidateUser.id;
+                    resolvedUser = candidateUser;
                 } else {
                     return res.status(400).json({ error: 'Token de redefinição inválido ou com finalidade incorreta.' });
                 }
@@ -559,7 +579,7 @@ export async function resetPassword(req: Request, res: Response) {
             });
         }
 
-        const user = await prisma.user.findUnique({ where: { id: targetUserId } });
+        const user = resolvedUser || (await prisma.user.findUnique({ where: { id: targetUserId } }));
         if (!user) {
             return res.status(404).json({ error: 'Usuário não encontrado.' });
         }

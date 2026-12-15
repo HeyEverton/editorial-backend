@@ -27,7 +27,7 @@ export function authenticateToken(req: AuthRequest, res: Response, next: NextFun
 
     try {
         const decoded: any = jwt.verify(token, JWT_SECRET);
-        if (!decoded || typeof decoded.id !== 'string') {
+        if (!decoded || typeof decoded.id !== 'string' || (decoded.purpose && decoded.purpose !== 'access')) {
             return res.status(401).json({
                 error: 'Sessão inválida',
                 message: 'Por favor, faça login novamente para atualizar sua credencial.'
@@ -64,7 +64,7 @@ export function optionalAuthenticateToken(req: AuthRequest, res: Response, next:
 
     try {
         const decoded: any = jwt.verify(token, JWT_SECRET);
-        if (decoded && typeof decoded.id === 'string') {
+        if (decoded && typeof decoded.id === 'string' && (!decoded.purpose || decoded.purpose === 'access')) {
             req.user = decoded;
         }
     } catch (error: any) {

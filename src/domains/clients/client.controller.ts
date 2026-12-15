@@ -13,7 +13,7 @@ function sanitizeImageUrl(url?: unknown): string | null {
   if (!trimmed) return null;
   if (
     /^https?:\/\//i.test(trimmed) ||
-    /^data:image\/(png|jpeg|jpg|webp|svg\+xml);base64,/i.test(trimmed)
+    /^data:image\/(png|jpeg|jpg|webp);base64,/i.test(trimmed)
   ) {
     return trimmed;
   }

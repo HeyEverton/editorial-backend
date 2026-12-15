@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
 import { Request, Response } from 'express';
@@ -10,6 +11,7 @@ import { AsaasPaymentResponse } from './asaas.types.js';
 import {
     parsePlanMetadataFromDescription,
     ParsedPlanMetadata,
+    isAdminUser,
 } from './planLimits.js';
 import { resolvePlanSlugAlias } from './planCatalog.js';
 import { sendMetaPurchaseEvent } from '../integrations/metaCapi.service.js';
@@ -529,28 +531,33 @@ export const getPaymentStatus = async (req: Request, res: Response) => {
         const reqUser = (req as any).user;
         const userId = reqUser?.id;
 
-        if (!paymentId) {
-            return res.status(400).json({ error: 'ID de pagamento não informado' });
+        if (!paymentId || !/^[a-zA-Z0-9_-]{4,80}$/.test(paymentId)) {
+            return res.status(400).json({ error: 'ID de pagamento inválido' });
         }
 
         if (!userId) {
             return res.status(401).json({ error: 'Não autenticado', message: 'Acesso negado. Por favor, faça login.' });
         }
 
-        // 1. Buscar transação local no MySQL
+        // 1. Buscar transação local no MySQL (nunca consulta Asaas sem transação registrada)
         const transaction = await prisma.paymentTransaction.findUnique({
             where: { asaasPaymentId: paymentId }
         });
 
-        // Validação estrita de IDOR: a transação DEVE pertencer ao usuário autenticado ou a um administrador
-        if (transaction) {
-            const isOwner = transaction.userId === userId;
-            const isAdmin =
-                reqUser?.role === 'Admin System' ||
-                reqUser?.role?.name === 'Admin System' ||
-                reqUser?.role === 'Administrator' ||
-                reqUser?.role?.name === 'Administrator';
-            if (!isOwner && !isAdmin) {
+        if (!transaction) {
+            return res.status(404).json({
+                error: 'Transação não encontrada',
+                message: 'Pagamento não localizado para sua conta.'
+            });
+        }
+
+        // Validação estrita de IDOR: a transação DEVE pertencer ao usuário autenticado ou a um administrador verificado no banco
+        if (transaction.userId !== userId) {
+            const requester = await prisma.user.findUnique({
+                where: { id: userId },
+                include: { role: true }
+            });
+            if (!isAdminUser(requester)) {
                 return res.status(403).json({
                     error: 'Acesso negado',
                     message: 'Você não possui permissão para consultar os dados desta transação.'
@@ -558,11 +565,11 @@ export const getPaymentStatus = async (req: Request, res: Response) => {
             }
         }
 
-        // 2. Se não encontrou ou o status local ainda é PENDING, consultar API do Asaas
-        let currentStatus = transaction?.status || 'PENDING';
+        // 2. Se o status local ainda é PENDING, consultar API do Asaas
+        let currentStatus = transaction.status || 'PENDING';
         let paymentDetails: any = null;
 
-        if (!transaction || currentStatus === 'PENDING') {
+        if (currentStatus === 'PENDING') {
             try {
                 paymentDetails = await asaasService.getPaymentDetails(paymentId);
                 currentStatus = paymentDetails.status;
@@ -571,30 +578,25 @@ export const getPaymentStatus = async (req: Request, res: Response) => {
                 if (isPaidStatus(currentStatus)) {
                     const paymentDate = paymentDetails.paymentDate ? new Date(paymentDetails.paymentDate) : new Date();
 
-                    if (transaction) {
-                        await prisma.paymentTransaction.update({
-                            where: { id: transaction.id },
-                            data: {
-                                status: 'RECEIVED',
-                                netValue: paymentDetails.netValue || null,
-                                paymentDate
-                            }
-                        });
-                    }
+                    await prisma.paymentTransaction.update({
+                        where: { id: transaction.id },
+                        data: {
+                            status: 'RECEIVED',
+                            netValue: paymentDetails.netValue || null,
+                            paymentDate
+                        }
+                    });
 
-                    const targetUserId = transaction?.userId || userId;
-                    if (targetUserId) {
-                        const effectiveDescription = transaction?.description || paymentDetails?.description;
-                        const effectiveSubId =
-                            transaction?.asaasSubscriptionId ?? paymentDetails?.subscription ?? undefined;
+                    const effectiveDescription = transaction.description || paymentDetails?.description;
+                    const effectiveSubId =
+                        transaction.asaasSubscriptionId ?? paymentDetails?.subscription ?? undefined;
 
-                        await activateUserSubscriptionFromPayment({
-                            userId: targetUserId,
-                            description: effectiveDescription,
-                            paymentDate,
-                            asaasSubscriptionId: effectiveSubId,
-                        });
-                    }
+                    await activateUserSubscriptionFromPayment({
+                        userId: transaction.userId,
+                        description: effectiveDescription,
+                        paymentDate,
+                        asaasSubscriptionId: effectiveSubId,
+                    });
                 }
             } catch (err: any) {
                 console.warn(`[PaymentController] Polling no Asaas falhou para ${paymentId}:`, err.message);
@@ -676,7 +678,12 @@ export const cancelUserSubscription = async (req: Request, res: Response) => {
         return res.json({ message: 'Assinatura cancelada com sucesso' });
     } catch (error: any) {
         console.error('[PaymentController] Erro ao cancelar assinatura:', error);
-        return res.status(500).json({ error: 'Erro ao cancelar assinatura', message: error.message });
+        return res.status(500).json({
+            error: 'Erro ao cancelar assinatura',
+            message: process.env.NODE_ENV === 'production'
+                ? 'Não foi possível cancelar a assinatura no momento.'
+                : error.message
+        });
     }
 };
 
@@ -690,8 +697,15 @@ export const handleWebhook = async (req: Request, res: Response) => {
         const webhookToken = Array.isArray(rawToken) ? rawToken[0] : rawToken;
         const configuredToken = process.env.ASAAS_WEBHOOK_TOKEN;
 
-        // 1. Verificação de Token/Segurança (Fail-Secure)
-        if (!configuredToken || !webhookToken || webhookToken !== configuredToken) {
+        // 1. Verificação de Token/Segurança (Fail-Secure + tempo constante)
+        const isTokenValid = (() => {
+            if (!configuredToken || !webhookToken) return false;
+            const expectedDigest = crypto.createHash('sha256').update(configuredToken).digest();
+            const receivedDigest = crypto.createHash('sha256').update(webhookToken).digest();
+            return crypto.timingSafeEqual(expectedDigest, receivedDigest);
+        })();
+
+        if (!isTokenValid) {
             console.warn('[Webhook Asaas] Token de acesso ausente, inválido ou não configurado no servidor');
             return res.status(401).json({ error: 'Token de webhook inválido ou não configurado' });
         }

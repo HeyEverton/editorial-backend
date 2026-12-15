@@ -192,7 +192,9 @@ export class AsaasPaymentService {
      */
     async getSubscriptionPayments(subscriptionId: string): Promise<AsaasPaymentResponse[]> {
         try {
-            const response = await this.client.get<{ data: AsaasPaymentResponse[] }>(`/subscriptions/${subscriptionId}/payments`);
+            const response = await this.client.get<{ data: AsaasPaymentResponse[] }>(
+                `/subscriptions/${encodeURIComponent(subscriptionId)}/payments`
+            );
             return response.data?.data || [];
         } catch (error: any) {
             console.error('[AsaasPaymentService] Erro ao buscar pagamentos da assinatura:', error?.response?.data || error.message);
@@ -205,7 +207,12 @@ export class AsaasPaymentService {
      */
     async getPaymentDetails(paymentId: string): Promise<AsaasPaymentResponse> {
         try {
-            const response = await this.client.get<AsaasPaymentResponse>(`/payments/${paymentId}`);
+            if (!/^[a-zA-Z0-9_-]{4,80}$/.test(paymentId)) {
+                throw new Error('Identificador de pagamento inválido.');
+            }
+            const response = await this.client.get<AsaasPaymentResponse>(
+                `/payments/${encodeURIComponent(paymentId)}`
+            );
             return response.data;
         } catch (error: any) {
             console.error('[AsaasPaymentService] Erro ao consultar pagamento:', error?.response?.data || error.message);
