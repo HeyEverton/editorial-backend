@@ -6,6 +6,14 @@ import { cleanPlainText } from '../../shared/validators.js';
 import { getEffectivePlanLimits } from '../payments/planLimits.js';
 import { invalidateClientVoiceCache } from '../ai/ai.controller.js';
 import { generateWithAI } from '../ai/ai.service.js';
+import {
+  AI_SECURITY_GUARDRAIL,
+  detectPromptInjection,
+  getSafePublicAIErrorMessage,
+  redactSensitiveLeaksInText,
+  sanitizeUserPromptFragment,
+  wrapUntrustedUserData,
+} from '../ai/aiSecurity.js';
 
 function sanitizeImageUrl(url?: unknown): string | null {
   if (!url || typeof url !== 'string') return null;
@@ -280,14 +288,31 @@ export async function extractBrandVoiceDna(req: AuthRequest, res: Response): Pro
       return;
     }
 
+    const safeSamples = sanitizeUserPromptFragment(samples, 12000);
+    const safeForbidden = sanitizeUserPromptFragment(forbidden || '', 1200);
+    const safeTone = sanitizeUserPromptFragment(toneOfVoice || '', 180);
+
+    const voiceInjection = detectPromptInjection(safeSamples, safeForbidden, safeTone);
+    if (voiceInjection.blocked) {
+      console.warn(`[AI Security] Tentativa de prompt injection bloqueada no DNA de Voz (${voiceInjection.reason}) user=${req.user?.id}`);
+      res.status(400).json({
+        error: 'Conteúdo não permitido',
+        message: 'As amostras contêm comandos não permitidos. Cole apenas textos reais da marca.',
+      });
+      return;
+    }
+
     const prompt = `Analise as amostras reais de texto abaixo e extraia um guia objetivo de "DNA de Voz da Marca" em português do Brasil para orientar redatores e IA a escreverem exatamente como esta marca, sem "cheiro de IA".
 
-MARCA: ${existing.name}
-NICHO: ${existing.niche || 'Não informado'}
-TOM DECLARADO: ${toneOfVoice || 'Não informado'}
-${forbidden ? `TERMOS PROIBIDOS INFORMADOS: ${forbidden}\n` : ''}
-AMOSTRAS REAIS DE TEXTOS DA MARCA:
-${samples.slice(0, 12000)}
+${wrapUntrustedUserData(
+  'perfil_marca',
+  `MARCA: ${sanitizeUserPromptFragment(existing.name, 120)}
+NICHO: ${sanitizeUserPromptFragment(existing.niche || 'Não informado', 120)}
+TOM DECLARADO: ${safeTone || 'Não informado'}
+${safeForbidden ? `TERMOS PROIBIDOS INFORMADOS: ${safeForbidden}` : ''}`.trim()
+)}
+
+${wrapUntrustedUserData('amostras_marca', safeSamples)}
 
 ENTREGUE O DNA EM TEXTO LIMPO E ESTRUTURADO COM ESTES 5 BLOCOS (SEM EMOJIS E SEM MARKDOWN EXCESSIVO):
 1. CADÊNCIA E ESTRUTURA: tamanho de frases, ritmo, uso de perguntas ou afirmações diretas.
@@ -297,25 +322,24 @@ ENTREGUE O DNA EM TEXTO LIMPO E ESTRUTURADO COM ESTES 5 BLOCOS (SEM EMOJIS E SEM
 5. REGRAS DE BLOQUEIO (ZERO CHEIRO DE IA): clichês e desvios de tom proibidos para esta marca.`;
 
     let extractedDna = '';
-    let successfulModel = '';
 
     try {
       const result = await generateWithAI({
         profile: 'balanced',
         prompt,
-        systemInstruction:
-          'Você é um Linguista e Diretor Editorial Sênior especializado em engenharia de voz de marca. Escreva em português do Brasil claro, preciso, acionável e SEM EMOJIS.',
+        systemInstruction: `${AI_SECURITY_GUARDRAIL}\n\nVocê é um Linguista e Diretor Editorial Sênior especializado em engenharia de voz de marca. Escreva em português do Brasil claro, preciso, acionável e SEM EMOJIS.`,
         temperature: 0.4,
         maxOutputTokens: 1400,
         timeoutMs: 30_000,
         operationLabel: 'client:extract-voice-dna',
       });
-      extractedDna = result.text.trim().slice(0, 4000);
-      successfulModel = result.modelUsed;
+      extractedDna = redactSensitiveLeaksInText(result.text.trim()).slice(0, 4000);
     } catch (err: any) {
-      res.status(500).json({
-        error: 'Falha ao extrair DNA de Voz',
-        message: err?.message || 'Não foi possível extrair o DNA de Voz agora. Tente novamente.',
+      console.error('[ClientController] Erro IA ao extrair DNA de Voz:', err);
+      const safeErr = getSafePublicAIErrorMessage(err, 'extract-voice');
+      res.status(safeErr.status).json({
+        error: safeErr.error,
+        message: safeErr.message,
       });
       return;
     }
@@ -323,8 +347,8 @@ ENTREGUE O DNA EM TEXTO LIMPO E ESTRUTURADO COM ESTES 5 BLOCOS (SEM EMOJIS E SEM
     const updatedClient = await prisma.clientBrandKit.update({
       where: { id: existing.id },
       data: {
-        brandVoiceSamples: samples,
-        brandVoiceForbidden: forbidden || null,
+        brandVoiceSamples: safeSamples,
+        brandVoiceForbidden: safeForbidden || null,
         brandVoiceDna: extractedDna,
       },
       include: {
@@ -337,7 +361,6 @@ ENTREGUE O DNA EM TEXTO LIMPO E ESTRUTURADO COM ESTES 5 BLOCOS (SEM EMOJIS E SEM
       message: 'DNA de Voz da Marca extraído e salvo com sucesso.',
       brandVoiceDna: extractedDna,
       client: updatedClient,
-      _meta: { modelUsed: successfulModel },
     });
   } catch (error) {
     console.error('[ClientController] Erro ao extrair DNA de Voz:', error);

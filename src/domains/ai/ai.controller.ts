@@ -5,9 +5,17 @@ import { getEffectivePlanLimits } from '../payments/planLimits.js';
 import {
     CANDIDATE_MODELS,
     generateWithAI,
-    isRateLimitError,
     streamWithAI,
 } from './ai.service.js';
+import {
+    AI_SECURITY_GUARDRAIL,
+    detectPromptInjection,
+    getSafePublicAIErrorMessage,
+    redactSensitiveLeaksInObject,
+    redactSensitiveLeaksInText,
+    sanitizeUserPromptFragment,
+    wrapUntrustedUserData,
+} from './aiSecurity.js';
 import { AITaskProfile } from './ai.types.js';
 
 export { CANDIDATE_MODELS };
@@ -125,26 +133,26 @@ async function buildStrategicPromptAddons(params: {
         if (client) {
             const voiceParts: string[] = [];
             if (client.brandVoiceDna && client.brandVoiceDna.trim()) {
-                voiceParts.push(client.brandVoiceDna.trim().slice(0, compact ? 900 : 2800));
+                voiceParts.push(sanitizeUserPromptFragment(client.brandVoiceDna, compact ? 900 : 2800));
             } else if (client.toneOfVoice && client.toneOfVoice.trim()) {
-                voiceParts.push(`Tom de voz da marca: ${client.toneOfVoice.trim().slice(0, 180)}`);
+                voiceParts.push(`Tom de voz da marca: ${sanitizeUserPromptFragment(client.toneOfVoice, 180)}`);
             }
 
             if (!compact && client.brandVoiceSamples && client.brandVoiceSamples.trim()) {
                 voiceParts.push(
-                    `Amostras reais de escrita da marca (emule o ritmo e vocabulário natural sem copiar literalmente):\n${client.brandVoiceSamples.trim().slice(0, 1600)}`
+                    `Amostras reais de escrita da marca (emule o ritmo e vocabulário natural sem copiar literalmente):\n${sanitizeUserPromptFragment(client.brandVoiceSamples, 1600)}`
                 );
             }
 
             if (voiceParts.length > 0) {
                 sections.push(
-                    `DNA DE VOZ REAL DA MARCA (${client.name}):\n${voiceParts.join('\n\n')}`
+                    `DNA DE VOZ REAL DA MARCA (${sanitizeUserPromptFragment(client.name, 120)}):\n${voiceParts.join('\n\n')}`
                 );
             }
 
             if (client.brandVoiceForbidden && client.brandVoiceForbidden.trim()) {
                 sections.push(
-                    `TERMOS PROIBIDOS (NUNCA USE ESTAS PALAVRAS OU EXPRESSÕES):\n${client.brandVoiceForbidden.trim().slice(0, compact ? 500 : 1200)}`
+                    `TERMOS PROIBIDOS (NUNCA USE ESTAS PALAVRAS OU EXPRESSÕES):\n${sanitizeUserPromptFragment(client.brandVoiceForbidden, compact ? 500 : 1200)}`
                 );
             }
         }
@@ -152,7 +160,7 @@ async function buildStrategicPromptAddons(params: {
 
     if (!compact && Array.isArray(params.avoidThemes)) {
         const cleanAvoid = params.avoidThemes
-            .map((item) => (typeof item === 'string' ? item.trim().slice(0, 160) : ''))
+            .map((item) => sanitizeUserPromptFragment(item, 160))
             .filter(Boolean)
             .slice(0, 30);
 
@@ -165,7 +173,7 @@ async function buildStrategicPromptAddons(params: {
 
     if (!compact && Array.isArray(params.seasonalDates)) {
         const cleanSeasonal = params.seasonalDates
-            .map((item) => (typeof item === 'string' ? item.trim().slice(0, 260) : ''))
+            .map((item) => sanitizeUserPromptFragment(item, 260))
             .filter(Boolean)
             .slice(0, 10);
 
@@ -176,7 +184,7 @@ async function buildStrategicPromptAddons(params: {
         }
     }
 
-    return sections.length > 0 ? `\n\n${sections.join('\n\n')}` : '';
+    return sections.length > 0 ? sections.join('\n\n') : '';
 }
 
 const EDITORIAL_DOCUMENT_SCHEMA = {
@@ -311,10 +319,31 @@ async function prepareGenerationContext(req: Request, res: Response): Promise<{
         if (!limits.canUseProFeatures) {
             res.status(403).json({
                 error: 'Recurso exclusivo Pro',
-                message: 'O Modo Diagnóstico Pré-Venda está disponível nos planos Estrategista e Boutique.',
+                message: 'O Modo Diagnóstico Pré-Venda está disponível nos planos Estrategista e Agência.',
             });
             return null;
         }
+    }
+
+    const safeRawText = sanitizeUserPromptFragment(rawText, MAX_RAW_TEXT_LENGTH);
+    const safeReferenceContext =
+        typeof referenceContext === 'string'
+            ? sanitizeUserPromptFragment(referenceContext, 3000)
+            : '';
+
+    const injectionCheck = detectPromptInjection(
+        safeRawText,
+        safeReferenceContext,
+        ...(Array.isArray(avoidThemes) ? avoidThemes.map((t) => String(t || '')) : []),
+        ...(Array.isArray(seasonalDates) ? seasonalDates.map((t) => String(t || '')) : [])
+    );
+    if (injectionCheck.blocked) {
+        console.warn(`[AI Security] Tentativa de prompt injection bloqueada (${injectionCheck.reason}) user=${(req as any).user?.id || 'anon'}`);
+        res.status(400).json({
+            error: 'Conteúdo não permitido',
+            message: 'O briefing contém instruções não permitidas pelo motor editorial. Envie apenas informações reais do projeto ou do cliente.',
+        });
+        return null;
     }
 
     const baseInstruction =
@@ -324,10 +353,15 @@ async function prepareGenerationContext(req: Request, res: Response): Promise<{
             ? SYSTEM_INSTRUCTION_STRUCTURAL
             : SYSTEM_INSTRUCTION_GENERATIVE;
 
-    let finalInstruction = `${baseInstruction}\n${COMMON_RULES}`;
+    // systemInstruction permanece 100% controlado pelo servidor (nenhum dado do usuário entra aqui)
+    const finalInstruction = `${AI_SECURITY_GUARDRAIL}\n\n${baseInstruction}\n${COMMON_RULES}`;
 
-    if (referenceContext && typeof referenceContext === 'string' && referenceContext.trim()) {
-        finalInstruction += `\n\nREFERÊNCIA DE ESTILO:\n${referenceContext.trim().slice(0, 3000)}`;
+    const promptSections: string[] = [
+        wrapUntrustedUserData('briefing', safeRawText),
+    ];
+
+    if (safeReferenceContext) {
+        promptSections.push(wrapUntrustedUserData('referencia_estilo', safeReferenceContext));
     }
 
     const strategicAddons = await buildStrategicPromptAddons({
@@ -338,11 +372,11 @@ async function prepareGenerationContext(req: Request, res: Response): Promise<{
         compact: false,
     });
     if (strategicAddons) {
-        finalInstruction += strategicAddons;
+        promptSections.push(wrapUntrustedUserData('contexto_estrategico', strategicAddons));
     }
 
     return {
-        rawText,
+        rawText: promptSections.join('\n\n'),
         workflow,
         finalInstruction,
         profile: resolveWorkflowProfile(workflow),
@@ -397,7 +431,7 @@ export async function generateEditorialDocument(req: Request, res: Response): Pr
             operationLabel: `generate:${prepared.workflow}`,
         });
 
-        const jsonResult = parseJsonSafely(result.text);
+        const jsonResult = redactSensitiveLeaksInObject(parseJsonSafely(result.text));
 
         // Incrementar contagem em paralelo sem bloquear a entrega da resposta
         incrementUserGenerations((req as any).user?.id);
@@ -405,20 +439,15 @@ export async function generateEditorialDocument(req: Request, res: Response): Pr
         res.json({
             ...jsonResult,
             _meta: {
-                modelUsed: result.modelUsed,
-                providerUsed: result.providerUsed,
                 durationMs: result.durationMs,
-                attempts: result.attempts,
             }
         });
     } catch (error: any) {
-        const rateLimited = isRateLimitError(error);
         console.error('[AI Generate Error]', error);
-        res.status(rateLimited ? 429 : 500).json({
-            error: rateLimited ? 'Alta demanda nos servidores de IA' : 'Erro no processamento da IA',
-            message: rateLimited
-                ? 'Os servidores da IA estão com alta demanda temporária. Por favor, aguarde 20 segundos e tente novamente.'
-                : `Falha na API de IA: ${error?.message || 'Erro desconhecido'}`
+        const safeErr = getSafePublicAIErrorMessage(error, 'generate');
+        res.status(safeErr.status).json({
+            error: safeErr.error,
+            message: safeErr.message,
         });
     }
 }
@@ -533,37 +562,31 @@ export async function generateEditorialDocumentStream(req: Request, res: Respons
             }
         );
 
-        const jsonResult = parseJsonSafely(result.text);
+        const jsonResult = redactSensitiveLeaksInObject(parseJsonSafely(result.text));
         incrementUserGenerations((req as any).user?.id);
 
         writeSseEvent(res, 'done', {
             document: {
                 ...jsonResult,
                 _meta: {
-                    modelUsed: result.modelUsed,
-                    providerUsed: result.providerUsed,
                     durationMs: result.durationMs,
-                    attempts: result.attempts,
                 },
             },
         });
         res.end();
     } catch (error: any) {
-        const rateLimited = isRateLimitError(error);
         console.error('[AI Generate Stream Error]', error);
-        const message = rateLimited
-            ? 'Os servidores da IA estão com alta demanda temporária. Por favor, aguarde 20 segundos e tente novamente.'
-            : `Falha na API de IA: ${error?.message || 'Erro desconhecido'}`;
+        const safeErr = getSafePublicAIErrorMessage(error, 'generate');
 
         if (!res.headersSent) {
-            res.status(rateLimited ? 429 : 500).json({
-                error: rateLimited ? 'Alta demanda nos servidores de IA' : 'Erro no processamento da IA',
-                message,
+            res.status(safeErr.status).json({
+                error: safeErr.error,
+                message: safeErr.message,
             });
             return;
         }
 
-        writeSseEvent(res, 'error', { message });
+        writeSseEvent(res, 'error', { message: safeErr.message });
         res.end();
     }
 }
@@ -661,18 +684,31 @@ async function prepareRefineContext(req: Request, res: Response): Promise<{
         if (!limits.canUseProFeatures) {
             res.status(403).json({
                 error: 'Recurso exclusivo Pro',
-                message: 'A Edição Cirúrgica com IA por bloco está disponível nos planos Estrategista e Boutique.',
+                message: 'A Edição Cirúrgica com IA por bloco está disponível nos planos Estrategista e Agência.',
             });
             return null;
         }
     }
 
+    const safeCurrentText = sanitizeUserPromptFragment(currentText, 6000);
+    const safeInstruction = sanitizeUserPromptFragment(instruction, 800);
+
     const contextLines = [
-        context?.projectTitle ? `Projeto: ${String(context.projectTitle).slice(0, 160)}` : '',
-        context?.format ? `Formato: ${String(context.format).slice(0, 40)}` : '',
-        context?.theme ? `Tema: ${String(context.theme).slice(0, 180)}` : '',
-        context?.toneOfVoice ? `Tom: ${String(context.toneOfVoice).slice(0, 140)}` : '',
+        context?.projectTitle ? `Projeto: ${sanitizeUserPromptFragment(context.projectTitle, 160)}` : '',
+        context?.format ? `Formato: ${sanitizeUserPromptFragment(context.format, 40)}` : '',
+        context?.theme ? `Tema: ${sanitizeUserPromptFragment(context.theme, 180)}` : '',
+        context?.toneOfVoice ? `Tom: ${sanitizeUserPromptFragment(context.toneOfVoice, 140)}` : '',
     ].filter(Boolean).join('\n');
+
+    const refineInjection = detectPromptInjection(safeInstruction, safeCurrentText, contextLines);
+    if (refineInjection.blocked) {
+        console.warn(`[AI Security] Tentativa de prompt injection bloqueada no refine (${refineInjection.reason}) user=${userId || 'anon'}`);
+        res.status(400).json({
+            error: 'Instrução não permitida',
+            message: 'A instrução contém comandos não permitidos. Solicite apenas ajustes editoriais no texto.',
+        });
+        return null;
+    }
 
     const strategicAddons = await buildStrategicPromptAddons({
         userId,
@@ -680,18 +716,22 @@ async function prepareRefineContext(req: Request, res: Response): Promise<{
         compact: true,
     });
 
-    const systemInstruction = `Você é um Diretor Criativo Sênior realizando edição cirúrgica em um único bloco editorial.
+    const systemInstruction = `${AI_SECURITY_GUARDRAIL}
+
+Você é um Diretor Criativo Sênior realizando edição cirúrgica em um único bloco editorial.
 REGRAS ESTRITAS:
 1. Retorne APENAS o texto final reescrito em texto puro, sem explicações, sem introduções, sem aspas extras ao redor e SEM EMOJIS.
-2. Aplique com precisão a instrução do usuário mantendo ortografia, acentuação perfeita e português do Brasil natural, elegante e pronto para publicação.${strategicAddons}`;
+2. Aplique com precisão a instrução editorial do usuário mantendo ortografia, acentuação perfeita e português do Brasil natural, elegante e pronto para publicação.`;
 
-    const prompt = `CAMPO: ${REFINE_FIELD_LABELS[String(fieldType)] || fieldType}
-${contextLines ? `CONTEXTO:\n${contextLines}\n` : ''}
-TEXTO ATUAL:
-${currentText.trim()}
+    const promptParts = [
+        `CAMPO: ${REFINE_FIELD_LABELS[String(fieldType)] || fieldType}`,
+        contextLines ? wrapUntrustedUserData('contexto_bloco', contextLines) : '',
+        strategicAddons ? wrapUntrustedUserData('voz_marca', strategicAddons) : '',
+        wrapUntrustedUserData('texto_atual', safeCurrentText),
+        wrapUntrustedUserData('ajuste_editorial', safeInstruction),
+    ].filter(Boolean);
 
-AJUSTE SOLICITADO:
-${instruction.trim()}`;
+    const prompt = promptParts.join('\n\n');
 
     return {
         fieldType: String(fieldType),
@@ -720,22 +760,17 @@ export async function refineEditorialBlock(req: Request, res: Response): Promise
         });
 
         res.json({
-            refinedText: sanitizeRefinedText(result.text),
+            refinedText: redactSensitiveLeaksInText(sanitizeRefinedText(result.text)),
             _meta: {
-                modelUsed: result.modelUsed,
-                providerUsed: result.providerUsed,
                 durationMs: result.durationMs,
-                attempts: result.attempts,
             },
         });
     } catch (error: any) {
-        const rateLimited = isRateLimitError(error);
         console.error('[AI Refine Error]', error);
-        res.status(rateLimited ? 429 : 500).json({
-            error: rateLimited ? 'Alta demanda nos servidores de IA' : 'Erro ao refinar bloco com IA',
-            message: rateLimited
-                ? 'Os servidores da IA estão com alta demanda temporária. Tente novamente em alguns segundos.'
-                : (error?.message || 'Não foi possível refinar este bloco agora. Tente novamente.'),
+        const safeErr = getSafePublicAIErrorMessage(error, 'refine');
+        res.status(safeErr.status).json({
+            error: safeErr.error,
+            message: safeErr.message,
         });
     }
 }
@@ -761,36 +796,30 @@ export async function refineEditorialBlockStream(req: Request, res: Response): P
                 operationLabel: `refine-stream:${prepared.fieldType}`,
             },
             (delta) => {
-                writeSseEvent(res, 'delta', { delta });
+                writeSseEvent(res, 'delta', { delta: redactSensitiveLeaksInText(delta) });
             }
         );
 
         writeSseEvent(res, 'done', {
-            refinedText: sanitizeRefinedText(result.text),
+            refinedText: redactSensitiveLeaksInText(sanitizeRefinedText(result.text)),
             _meta: {
-                modelUsed: result.modelUsed,
-                providerUsed: result.providerUsed,
                 durationMs: result.durationMs,
-                attempts: result.attempts,
             },
         });
         res.end();
     } catch (error: any) {
-        const rateLimited = isRateLimitError(error);
         console.error('[AI Refine Stream Error]', error);
-        const message = rateLimited
-            ? 'Os servidores da IA estão com alta demanda temporária. Tente novamente em alguns segundos.'
-            : (error?.message || 'Não foi possível refinar este bloco agora. Tente novamente.');
+        const safeErr = getSafePublicAIErrorMessage(error, 'refine');
 
         if (!res.headersSent) {
-            res.status(rateLimited ? 429 : 500).json({
-                error: 'Erro ao refinar bloco com IA',
-                message,
+            res.status(safeErr.status).json({
+                error: safeErr.error,
+                message: safeErr.message,
             });
             return;
         }
 
-        writeSseEvent(res, 'error', { message });
+        writeSseEvent(res, 'error', { message: safeErr.message });
         res.end();
     }
 }

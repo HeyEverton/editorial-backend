@@ -9,7 +9,7 @@ const prisma = new PrismaClient();
 async function main() {
   console.log('[SEED] Iniciando população inicial do banco de dados com ULID e RBAC...');
 
-  // 1. Criar/Atualizar os 3 Planos Oficiais (Nova Escada: Essencial / Estrategista / Boutique)
+  // 1. Criar/Atualizar os 3 Planos Oficiais (Nova Escada: Essencial / Estrategista / Agência)
   const dbPlans: Record<string, any> = {};
   for (const p of OFFICIAL_PLANS) {
     const existing = await prisma.plan.findUnique({ where: { slug: p.slug } });

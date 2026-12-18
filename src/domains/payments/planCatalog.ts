@@ -27,8 +27,8 @@ export const OFFICIAL_PLANS: OfficialPlanDefinition[] = [
     sub: '1 a 3 clientes',
     audience: 'Para quem atende de 1 a 3 clientes.',
     cta: 'Começar no Essencial',
-    priceMensal: 67,
-    priceAnual: 660, // 12x de R$ 55
+    priceMensal: 47,
+    priceAnual: 468, // 12x de R$ 39
     maxGenerationsPerMonth: 10,
     maxProjects: 5,
     maxClients: 3,
@@ -50,8 +50,8 @@ export const OFFICIAL_PLANS: OfficialPlanDefinition[] = [
     sub: '4 a 15 clientes · Mais escolhido',
     audience: 'Para quem atende de 4 a 15 clientes.',
     cta: 'Assinar Estrategista',
-    priceMensal: 147,
-    priceAnual: 1428, // 12x de R$ 119
+    priceMensal: 97,
+    priceAnual: 948, // 12x de R$ 79
     maxGenerationsPerMonth: -1,
     maxProjects: 15,
     maxClients: 15,
@@ -70,13 +70,13 @@ export const OFFICIAL_PLANS: OfficialPlanDefinition[] = [
   },
   {
     slug: 'master',
-    aliases: ['master', 'boutique', 'agencia'],
-    name: 'Boutique',
+    aliases: ['master', 'agencia', 'boutique'],
+    name: 'Agência',
     sub: 'Agências e consultorias',
     audience: 'Para agências e consultorias.',
-    cta: 'Assinar Boutique',
-    priceMensal: 297,
-    priceAnual: 2868, // 12x de R$ 239
+    cta: 'Assinar Agência',
+    priceMensal: 197,
+    priceAnual: 1908, // 12x de R$ 159
     maxGenerationsPerMonth: -1,
     maxProjects: -1,
     maxClients: -1,

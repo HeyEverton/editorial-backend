@@ -66,7 +66,7 @@ export async function toggleProjectShare(req: AuthRequest, res: Response): Promi
     if (!limits.canUseProFeatures) {
       res.status(403).json({
         error: 'Recurso exclusivo Pro',
-        message: 'O Link Interativo de Aprovação de Pauta está disponível nos planos Estrategista e Boutique.',
+        message: 'O Link Interativo de Aprovação de Pauta está disponível nos planos Estrategista e Agência.',
       });
       return;
     }
