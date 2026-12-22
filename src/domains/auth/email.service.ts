@@ -82,7 +82,10 @@ class EmailService {
   async sendWelcomeEmail(to: string, nome?: string | null): Promise<EmailSendResult> {
     const apiKey = process.env.RESEND_API_KEY;
     const from = process.env.EMAIL_FROM || 'Runa <noreply@useruna.com>';
-    const frontendUrl = (process.env.FRONTEND_URL || 'https://useruna.com').replace(/\/+$/, '');
+    const frontendUrl = (process.env.FRONTEND_URL || 'https://useruna.com')
+      .split(',')[0]
+      .trim()
+      .replace(/\/+$/, '');
     const createLink = `${frontendUrl}/elite/criar`;
     const firstName = (nome || '').trim().split(/\s+/)[0] || 'por aqui';
 

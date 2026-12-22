@@ -46,6 +46,11 @@ export async function sendMetaPurchaseEvent(payload: MetaPurchasePayload): Promi
   if (em) userData.em = [em];
   if (ph) userData.ph = [ph];
 
+  const primaryFrontendUrl = (process.env.FRONTEND_URL || 'https://useruna.com')
+    .split(',')[0]
+    .trim()
+    .replace(/\/+$/, '');
+
   const body: Record<string, any> = {
     data: [
       {
@@ -53,7 +58,7 @@ export async function sendMetaPurchaseEvent(payload: MetaPurchasePayload): Promi
         event_time: Math.floor(Date.now() / 1000),
         event_id: payload.eventId,
         action_source: 'website',
-        event_source_url: payload.eventSourceUrl || process.env.FRONTEND_URL || 'https://useruna.com',
+        event_source_url: payload.eventSourceUrl || primaryFrontendUrl,
         user_data: userData,
         custom_data: {
           currency: payload.currency || 'BRL',
