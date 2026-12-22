@@ -5,7 +5,7 @@
     "main": "server.js",
     "type": "module",
     "scripts": {
-        "build": "prisma generate && tsc",
+        "build": "node ./node_modules/prisma/build/index.js generate && node ./node_modules/typescript/bin/tsc",
         "start": "node dist/server.js",
         "dev": "tsx watch src/server.ts",
         "seed": "prisma db seed",
